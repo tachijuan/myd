@@ -1,4 +1,4 @@
-.TH "MYD" "1" "December 2026" "myd 1.9.1" "User Commands"
+.TH "MYD" "1" "January 2027" "myd 1.10.0" "User Commands"
 .SH NAME
 myd \- vi-like terminal file browser
 .SH SYNOPSIS
@@ -1166,19 +1166,23 @@ set \-g allow\-passthrough on
 .fi
 .RE
 .PP
-Sixel is preferred inside tmux even though the others look better, because it
-survives a multiplexer cleanly: it is a single escape sequence, where a kitty
-image is a chain of dozens that each have to be wrapped individually. When myd
-falls back to blocks anyway, the preview footer names the setting that would
-change that.
+Sixel survives the multiplexer without configuration \(em tmux parses and
+re-draws it itself \(em so it is the answer wherever the terminal outside tmux
+is one myd cannot identify. With allow-passthrough on and the outer terminal
+identified, the chunked protocol is used instead: it is truecolour where sixel
+is a palette, and it has no single-sequence ceiling. When myd falls back to
+blocks anyway, the preview footer names the setting that would change that.
 .PP
-Inside tmux the kitty protocol is used whatever the terminal's own protocol is.
-This is about how the image is carried rather than what decodes it: kitty splits
-a picture into roughly 4 KB chunks, each its own escape, while iTerm2 sends one
-sequence however large \(em and a single large escape is what a multiplexer will
-not deliver. iTerm2 understands kitty's protocol, so this costs nothing and
+Inside tmux the kitty protocol carries the image whenever the outer terminal is
+identified, whatever that terminal's own protocol is. This is about how the
+image is carried rather than what decodes it: kitty splits a picture into
+roughly 4 KB chunks, each its own escape, while iTerm2 sends one sequence
+however large \(em and a single large escape is what a multiplexer will not
+deliver. iTerm2 understands kitty's protocol, so this costs nothing there and
 removes the size ceiling, keeping full resolution in tmux rather than shrinking
-images to fit.
+images to fit. The identification comes from the environment: tmux answers the
+Device Attributes probe itself, and every recent tmux claims sixel in that
+reply, so the probe cannot tell the outer terminal from the multiplexer.
 .PP
 The per-escape limit remains as a backstop. \fBMYD_PREVIEW_MAX_PAYLOAD\fR sets
 it in kilobytes, and \fB0\fR removes it. It is judged per sequence rather than

@@ -208,30 +208,43 @@ pub fn decide(env: &EnvVars, probed: Option<Probed>) -> Decision {
     // Inside a multiplexer the sequence has to survive being forwarded.
     if env.tmux.is_some() {
         // tmux parses and re-emits sixel itself, so it needs no passthrough.
-        if caps.sixel {
-            return Decision(Protocol::Sixel, None, cell);
-        }
-        // The rest ride the passthrough escape, which is off by default.
         if !env.tmux_passthrough {
+            if caps.sixel {
+                return Decision(Protocol::Sixel, None, cell);
+            }
+            // The rest ride the passthrough escape, which is off by default.
             return Decision(
                 Protocol::Blocks,
                 Some("tmux needs: set -g allow-passthrough on"),
                 cell,
             );
         }
-        // kitty's protocol, even on a terminal whose own protocol is iTerm2's.
+        // With passthrough on, the chunked truecolour protocol can reach the
+        // outer terminal, and it is the one to prefer wherever that terminal
+        // is identified — it is truecolour against sixel's palette, and it
+        // carries no single-sequence ceiling.
         //
-        // This is about how the image is *carried*, not which terminal is at the
-        // far end. kitty splits an image into ~4KB chunks, each its own escape,
-        // where iTerm2 sends one sequence however large — and a large single
-        // sequence is what a multiplexer will not deliver. Confirmed directly:
-        // `timg` run inside this tmux draws nothing for a large photo or a PDF
-        // page unless forced to `-pk`, at which point both appear.
+        // The order matters because the probe cannot tell the outer terminal
+        // from tmux: the Device Attributes query is answered by tmux itself,
+        // and every modern tmux claims sixel in its reply. Sixel-first meant
+        // that claim silently downgraded *every* tmux session — including
+        // iTerm2's, the one terminal verified below to understand kitty's
+        // protocol — to a palette, with the raster sized for a smaller box
+        // than the pane.
         //
-        // iTerm2 understands kitty's protocol, so this costs nothing there and
-        // removes the size ceiling that forced previews to be shrunk until they
-        // were unreadable.
-        return Decision(Protocol::Kitty, None, cell);
+        // An outer terminal the environment does not name keeps sixel: tmux
+        // re-emits sixel for it, and a wrong guess prints or blanks.
+        //
+        // This is about how the image is *carried*, not which terminal is at
+        // the far end. kitty splits an image into ~4KB chunks, each its own
+        // escape, where iTerm2 sends one sequence however large — and a large
+        // single sequence is what a multiplexer will not deliver. Confirmed
+        // directly: `timg` run inside this tmux draws nothing for a large photo
+        // or a PDF page unless forced to `-pk`, at which point both appear.
+        if env_capabilities(env).kitty || !caps.sixel {
+            return Decision(Protocol::Kitty, None, cell);
+        }
+        return Decision(Protocol::Sixel, None, cell);
     }
 
     // GNU screen has no passthrough worth relying on. (tmux also sets
@@ -958,14 +971,21 @@ fn scale_axis(cells: u16, real: u32, assumed: u32) -> u16 {
 /// filling most of the space on a taller one. Sixel is the fallback protocol;
 /// the ones that can be pinned exactly are preferred where available.
 pub fn sixel_row_budget(rows: u16) -> u16 {
+    row_budget_for(cell_size().is_some(), rows)
+}
+
+/// The row hedge, with the measurement handed in so the arithmetic can be
+/// tested without a terminal.
+fn row_budget_for(measured: bool, rows: u16) -> u16 {
     // With the cell size measured there is nothing to hedge against: timg's
     // 18-pixel assumption is what the budget exists to absorb, and knowing the
     // real figure makes the reserved rows exactly right. Shrinking anyway is
     // what made forced sixel look small in a native terminal.
-    if cell_size().is_some() {
-        return rows.max(1);
+    if measured {
+        rows.max(1)
+    } else {
+        (rows.saturating_mul(3) / 4).max(1)
     }
-    (rows.saturating_mul(3) / 4).max(1)
 }
 
 /// Largest escape a multiplexer will carry in one piece, in bytes.
@@ -1050,6 +1070,33 @@ pub fn scale_rows_for_cell(rows: u16) -> u16 {
     }
     let scaled = u32::from(rows) * u32::from(ch) / ASSUMED_CELL_H;
     scaled.min(u32::from(u16::MAX)) as u16
+}
+
+/// The geometry to ask timg for when rendering sixel into a `cols x rows` pane.
+///
+/// Sixel carries no cell-count control that could correct anything after the
+/// fact, so the geometry is the only lever there is, and timg sizes the raster
+/// by an assumed 9x18 cell. Where the real cell is known, both axes are scaled
+/// so the raster lands on the pane's true pixel box. Scaling the rows alone —
+/// which is all this used to do — is what made sixel come out narrow: a 16px
+/// cell width asked for at 9 leaves the image letterboxed inside two thirds
+/// of the pane, small and off-centre, while the row axis alone looked right.
+pub fn sixel_geometry(cols: u16, rows: u16) -> (u16, u16) {
+    geometry_for(cell_size(), cols, rows)
+}
+
+/// The arithmetic of [`sixel_geometry`], with the measurement handed in so the
+/// scaling can be tested without a terminal to measure on.
+fn geometry_for(cell: Option<(u16, u16)>, cols: u16, rows: u16) -> (u16, u16) {
+    let rows = row_budget_for(cell.is_some(), rows);
+    match cell {
+        Some((cw, ch)) => (
+            scale_axis(cols, u32::from(cw), ASSUMED_CELL_W),
+            scale_axis(rows, u32::from(ch), ASSUMED_CELL_H),
+        ),
+        // Nothing measured: the row budget is the only hedge there is.
+        None => (cols, rows),
+    }
 }
 
 /// The escape that deletes a previously drawn image, where the protocol has one.
@@ -1355,6 +1402,100 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(*decide(&e, Some(probed)), Protocol::Sixel);
+    }
+
+    /// Every modern tmux claims sixel in its Device Attributes reply, and the
+    /// probe cannot tell that answer from the outer terminal's — the query is
+    /// answered by tmux itself. Sixel-first therefore silently downgraded
+    /// *every* tmux session to a palette, including iTerm2's, and the raster
+    /// was sized for a smaller box than the pane. With passthrough on, an
+    /// identified outer terminal gets the chunked truecolour protocol instead.
+    #[test]
+    fn tmux_sixel_claim_does_not_downgrade_an_identified_terminal() {
+        let e = EnvVars {
+            term: Some("screen-256color".into()),
+            term_program: Some("tmux".into()),
+            lc_terminal: Some("iTerm2".into()),
+            tmux: Some("/tmp/tmux-1000/default,1,0".into()),
+            tmux_passthrough: true,
+            ..env()
+        };
+        // What tmux 3.4+ answers to the probe, whatever sits outside it.
+        let probed = Probed {
+            kitty: false,
+            sixel: true,
+            ..Default::default()
+        };
+        assert_eq!(*decide(&e, Some(probed)), Protocol::Kitty);
+    }
+
+    /// An outer terminal the environment does not name keeps sixel under tmux:
+    /// nothing confirms it speaks the chunked protocol, and a wrong guess
+    /// prints or blanks, while tmux re-emits sixel for it.
+    #[test]
+    fn tmux_with_passthrough_keeps_sixel_for_an_unnamed_outer_terminal() {
+        let e = EnvVars {
+            term: Some("screen-256color".into()),
+            term_program: Some("tmux".into()),
+            tmux: Some("/tmp/tmux-1000/default,1,0".into()),
+            tmux_passthrough: true,
+            ..env()
+        };
+        let probed = Probed {
+            kitty: false,
+            sixel: true,
+            ..Default::default()
+        };
+        assert_eq!(*decide(&e, Some(probed)), Protocol::Sixel);
+    }
+
+    /// Without passthrough the choice is sixel where it is claimed, and blocks
+    /// that say what to enable otherwise — the chunked protocol needs the
+    /// passthrough escape to leave the pane at all.
+    #[test]
+    fn tmux_without_passthrough_falls_back_to_sixel_then_blocks() {
+        let base = EnvVars {
+            term: Some("screen-256color".into()),
+            term_program: Some("tmux".into()),
+            lc_terminal: Some("iTerm2".into()),
+            tmux: Some("/tmp/tmux-1000/default,1,0".into()),
+            tmux_passthrough: false,
+            ..env()
+        };
+        let sixel = Probed {
+            kitty: false,
+            sixel: true,
+            ..Default::default()
+        };
+        assert_eq!(*decide(&base, Some(sixel)), Protocol::Sixel);
+
+        let none = Probed {
+            kitty: false,
+            sixel: false,
+            ..Default::default()
+        };
+        let d = decide(&base, Some(none));
+        assert_eq!(*d, Protocol::Blocks);
+        assert!(
+            d.1.is_some_and(|s| s.contains("allow-passthrough")),
+            "the fallback should say what to turn on: {:?}",
+            d.1
+        );
+    }
+
+    /// Sixel's geometry scales both axes to the real cell. Scaling the rows
+    /// alone is what made sixel come out narrow: a 16px cell width asked for
+    /// at 9 leaves the image letterboxed inside two thirds of the pane.
+    #[test]
+    fn sixel_geometry_scales_both_axes_to_the_real_cell() {
+        assert_eq!(
+            geometry_for(Some((16, 32)), 80, 40),
+            (80 * 16 / 9, 40 * 32 / 18)
+        );
+        // A cell at or below timg's assumption needs no scaling on either axis.
+        assert_eq!(geometry_for(Some((9, 18)), 80, 40), (80, 40));
+        // Nothing measured: columns alone, and the row hedge.
+        assert_eq!(geometry_for(None, 80, 40), (80, 30));
     }
 
     /// Outside tmux the better protocols win; sixel is the fallback.

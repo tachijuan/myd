@@ -286,27 +286,16 @@ pub fn render(
         Backend::Timg => protocol,
         Backend::Chafa => Protocol::Blocks,
     };
-    // Sixel is sized by the geometry alone — unlike kitty and iTerm2 it carries
-    // no cell-count control that could correct an overflow afterwards, so what
-    // timg rasterises is exactly what appears.
-    //
-    // timg divides the geometry by an assumed 9x18 cell to reach a pixel size.
-    // Where the real cell is known, the geometry is scaled so that assumption
-    // lands on the pane's true pixel box: a taller real cell means asking for
-    // proportionally more rows. Without that the image is drawn for a smaller
-    // screen than the one it is on, which is why a forced sixel came out small.
-    let rows = if protocol == Protocol::Sixel {
-        let budgeted = super::graphics::sixel_row_budget(rows);
-        super::graphics::scale_rows_for_cell(budgeted)
-    } else {
-        rows
-    };
     // kitty and iTerm2 are told the cell count in the escape, so the raster can
     // be asked for larger than the pane without occupying more of it — which is
-    // what stops the image arriving too few pixels to fill a real cell. Sixel has
-    // no such pinning: its raster *is* its size, so it is asked for exactly what
-    // it should occupy.
-    let (cols, rows) = if protocol.is_graphics() && protocol != Protocol::Sixel {
+    // what stops the image arriving too few pixels to fill a real cell. Sixel
+    // has no such pinning: its raster *is* its size, so it is asked for exactly
+    // what it should occupy — on both axes, since timg divides the geometry by
+    // an assumed 9x18 cell to reach a pixel size and a pane whose real cell is
+    // wider than that needs proportionally more columns, not just rows.
+    let (cols, rows) = if protocol == Protocol::Sixel {
+        super::graphics::sixel_geometry(cols, rows)
+    } else if protocol.is_graphics() {
         super::graphics::oversampled_geometry(cols, rows)
     } else {
         (cols, rows)
@@ -318,6 +307,19 @@ pub fn render(
     // payload, so a few steps cover a very large image, and each step is a real
     // render rather than a guess at what the size would be.
     let in_multiplexer = std::env::var_os("TMUX").is_some();
+    if std::env::var_os("MYD_DEBUG_RENDER").is_some() {
+        eprintln!(
+            "RENDERDBG: proto={:?} geom={:?} cell={:?} args={:?}",
+            protocol,
+            (cols, rows),
+            super::graphics::cell_size(),
+            backend
+                .args(path, cols, rows, page, protocol)
+                .iter()
+                .map(|a| a.to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+        );
+    }
     let mut attempt = run_with_timeout(backend.binary(), &backend.args(path, cols, rows, page, protocol));
 
     if in_multiplexer {
