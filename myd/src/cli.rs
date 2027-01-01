@@ -31,11 +31,26 @@ pub struct Cli {
     pub directory: bool,
 
     /// Browse without measuring directory sizes (the `S` toggle, from the start).
+    // The default now, kept so every script and alias that already passes it
+    // keeps working. It has nothing left to *say* — `--full` is the only thing
+    // that changes the answer — so the field earns its place by making
+    // `-s -f` a reported contradiction instead of a silently-measured session,
+    // the same reasoning as `--directory` with a path above.
+    //
     // Applies to whichever panels open, single or dual. Remote panels are never
     // measured anyway, so the flag is simply redundant there rather than wrong —
     // no reason to say so.
-    #[arg(long, short = 's')]
+    #[arg(long, short = 's', conflicts_with = "full")]
     pub shallow: bool,
+
+    /// Browse with measured directory sizes, the walk `-s` used to opt out of.
+    // A bare `myd` lists directories without the recursive walk, so this is now
+    // the way to ask for what used to be the default. Like `-s` it describes the
+    // session: it is the starting mode for directories with no remembered
+    // preference of their own, and the `S` toggle overrides it in either
+    // direction.
+    #[arg(long, short = 'f')]
+    pub full: bool,
 }
 
 /// Whether a path-like argument is actually a remote target (`sftp://…` or
@@ -56,9 +71,9 @@ pub enum Startup {
     /// Show the picker and open nothing until a destination is chosen.
     Picker {
         /// Open whatever the picker chooses without measuring directory sizes.
-        /// `-s` describes the session, so it has to survive the detour through
-        /// the picker — a directory typed into the field is still a directory
-        /// the user asked to open shallow.
+        /// The startup traversal mode describes the session, so it has to survive
+        /// the detour through the picker — a directory typed into the field is
+        /// still a directory the user asked to open that way.
         shallow: bool,
     },
     /// Open local panels: left, optional right, and whether to split.
@@ -83,6 +98,15 @@ pub enum Startup {
 }
 
 impl Cli {
+    /// How the session opens a directory with no remembered traversal mode.
+    ///
+    /// Shallow unless `--full` asks for the walk. `-s` is the default now, so it
+    /// says nothing here — it is still accepted, and still refuses to be combined
+    /// with `--full`.
+    pub fn starts_shallow(&self) -> bool {
+        !self.full
+    }
+
     /// Decide what to open. `cwd` stands in for the current directory, so the
     /// choice does not depend on where the test process happens to be.
     pub fn startup(&self, cwd: Option<PathBuf>) -> Startup {
@@ -94,7 +118,7 @@ impl Cli {
         };
 
         if self.directory {
-            return Startup::Picker { shallow: self.shallow };
+            return Startup::Picker { shallow: self.starts_shallow() };
         }
         // Either positional may be the remote one. Checking only the first left
         // `myd /tmp sftp://host` handing "sftp://host" to a panel as a path,
@@ -107,7 +131,7 @@ impl Cli {
                 panel: 1,
                 local: self.path.clone(),
                 dual: true,
-                shallow: self.shallow,
+                shallow: self.starts_shallow(),
             };
         }
         if let Some(target) = as_remote(&self.path) {
@@ -126,14 +150,14 @@ impl Cli {
                 panel: 0,
                 local,
                 dual,
-                shallow: self.shallow,
+                shallow: self.starts_shallow(),
             };
         }
         Startup::Local {
             left: self.path.clone(),
             right: self.right.clone(),
             dual: self.dual,
-            shallow: self.shallow,
+            shallow: self.starts_shallow(),
         }
     }
 }
@@ -171,7 +195,7 @@ mod tests {
                 panel: 1,
                 local: Some(PathBuf::from("/tmp")),
                 dual: true,
-                shallow: false,
+                shallow: true,
             },
             "the remote belongs in the right pane, beside the local path"
         );
@@ -190,7 +214,7 @@ mod tests {
                 panel: 0,
                 local: None,
                 dual: false,
-                shallow: false,
+                shallow: true,
             },
             "a remote on its own takes the whole window"
         );
@@ -208,7 +232,7 @@ mod tests {
                 panel: 0,
                 local: Some(PathBuf::from("/tmp")),
                 dual: true,
-                shallow: false,
+                shallow: true,
             }
         );
 
@@ -222,17 +246,20 @@ mod tests {
                 panel: 0,
                 local: Some(PathBuf::from("/cwd")),
                 dual: true,
-                shallow: false,
+                shallow: true,
             }
         );
     }
 
     #[test]
     fn local_arguments_are_unchanged() {
+        // Shallow, not measured: the recursive walk is what has to be asked for
+        // now. The layout the arguments describe is what these assertions are
+        // about, and that is unchanged.
         let cli = Cli::try_parse_from(["myd"]).unwrap();
         assert_eq!(
             cli.startup(Some(PathBuf::from("/cwd"))),
-            Startup::Local { left: None, right: None, dual: false, shallow: false }
+            Startup::Local { left: None, right: None, dual: false, shallow: true }
         );
 
         let cli = Cli::try_parse_from(["myd", "/tmp", "/var"]).unwrap();
@@ -242,14 +269,14 @@ mod tests {
                 left: Some(PathBuf::from("/tmp")),
                 right: Some(PathBuf::from("/var")),
                 dual: false,
-                shallow: false,
+                shallow: true,
             },
             "two local paths are still the plain dual-panel form"
         );
 
         // The flag wins over everything else.
         let cli = Cli::try_parse_from(["myd", "--directory"]).unwrap();
-        assert_eq!(cli.startup(None), Startup::Picker { shallow: false });
+        assert_eq!(cli.startup(None), Startup::Picker { shallow: true });
     }
 
     #[test]
@@ -300,8 +327,56 @@ mod tests {
         let cli = Cli::try_parse_from(["myd", "-s", "-d"]).unwrap();
         assert_eq!(cli.startup(None), Startup::Picker { shallow: true });
 
-        // Off unless asked for.
-        assert!(!Cli::try_parse_from(["myd", "/tmp"]).unwrap().shallow);
+        // The default, with the flag absent: nothing to ask for either way.
+        let cli = Cli::try_parse_from(["myd", "/tmp"]).unwrap();
+        assert!(cli.starts_shallow(), "a bare `myd` does not walk the tree");
+    }
+
+    /// `--full` asks for the measured traversal; `-s` remains the default.
+    #[test]
+    fn measuring_is_now_the_opt_in() {
+        let cli = Cli::try_parse_from(["myd", "--full", "/tmp"]).unwrap();
+        assert!(cli.full);
+        assert_eq!(
+            cli.startup(None),
+            Startup::Local {
+                left: Some(PathBuf::from("/tmp")),
+                right: None,
+                dual: false,
+                shallow: false,
+            },
+            "--full buys the recursive walk back for the session"
+        );
+
+        // The short form, and the same for a split and for the picker: the flag
+        // describes the session, so it rides along with whatever layout was asked
+        // for, exactly as `-s` does.
+        assert!(!Cli::try_parse_from(["myd", "-f"]).unwrap().starts_shallow());
+        assert_eq!(
+            Cli::try_parse_from(["myd", "--full", "/tmp", "/var"]).unwrap().startup(None),
+            Startup::Local {
+                left: Some(PathBuf::from("/tmp")),
+                right: Some(PathBuf::from("/var")),
+                dual: false,
+                shallow: false,
+            }
+        );
+        assert_eq!(
+            Cli::try_parse_from(["myd", "-f", "-d"]).unwrap().startup(None),
+            Startup::Picker { shallow: false }
+        );
+
+        // Without it, shallow — which is what `-s` also asks for, so the two now
+        // agree and the flag is redundant rather than wrong.
+        for args in [vec!["myd"], vec!["myd", "/tmp"], vec!["myd", "-s"]] {
+            let cli = Cli::try_parse_from(args.clone()).unwrap();
+            assert!(cli.starts_shallow(), "`{args:?}` browses without measuring");
+        }
+
+        // Asking both ways is a contradiction, reported rather than resolved by
+        // whichever argument happened to be parsed last.
+        assert!(Cli::try_parse_from(["myd", "-s", "-f"]).is_err());
+        assert!(Cli::try_parse_from(["myd", "--shallow", "--full"]).is_err());
     }
 
     #[test]

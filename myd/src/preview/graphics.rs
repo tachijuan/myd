@@ -1184,6 +1184,14 @@ pub fn is_complete(payload: &str) -> bool {
 /// the move is a complete escape in its own right, and the pair that
 /// follows is exactly the one that always worked.
 ///
+/// The move's own escapes are doubled on the way in, like every other byte of
+/// the payload. tmux's DCS parser halves each `ESC ESC` pair it finds inside
+/// an envelope but *eats* a lone ESC: `ESC [` arrives as `[`, the escape
+/// swallowed by the state machine. A raw move therefore reached the terminal
+/// as the literal text `[4;6H` and the image was drawn wherever the
+/// multiplexer's cursor happened to be — the move in place but not in
+/// effect, which is what "out of frame" looked like on screen.
+///
 /// A payload carrying no envelope comes back unchanged; the caller has
 /// already wrapped it by then, or is outside tmux and writes moves raw.
 pub fn prepend_tmux_move(payload: &str, move_escape: &str) -> String {
@@ -1191,9 +1199,16 @@ pub fn prepend_tmux_move(payload: &str, move_escape: &str) -> String {
     match payload.find(MARKER) {
         Some(pos) => {
             let at = pos + MARKER.len();
-            let mut out = String::with_capacity(payload.len() + move_escape.len());
+            let mut escaped = String::with_capacity(move_escape.len() + 8);
+            for c in move_escape.chars() {
+                if c == '\x1b' {
+                    escaped.push('\x1b');
+                }
+                escaped.push(c);
+            }
+            let mut out = String::with_capacity(payload.len() + escaped.len());
             out.push_str(&payload[..at]);
-            out.push_str(move_escape);
+            out.push_str(&escaped);
             out.push_str(&payload[at..]);
             out
         }
@@ -2331,9 +2346,13 @@ mod tests {
         let first = moved.find("\x1b_G").expect("first chunk");
         let move_at = moved.find("\x1b[4;6H").expect("the move");
         assert!(move_at < first, "the move must precede the first chunk");
+
+        // The move's ESC is doubled, like every byte inside the envelope:
+        // tmux halves `ESC ESC` to `ESC` on the way out, but *eats* a lone
+        // ESC, so a raw move would arrive as the literal text `[4;6H`.
         assert!(
-            moved[..move_at].ends_with("\x1bPtmux;"),
-            "the move must be inside the envelope, got {:?}",
+            moved[..move_at].ends_with("\x1bPtmux;\x1b"),
+            "the move must be inside the envelope with its escape doubled, got {:?}",
             &moved[..(move_at + 8).min(moved.len())]
         );
         // And the pair the move precedes must stay whole.
@@ -2346,6 +2365,22 @@ mod tests {
         assert_eq!(moved.matches("\x1b_G").count(), 2);
         assert_eq!(moved.matches("\x1b[4;6H").count(), 1);
         assert!(moved.ends_with("\x1b\\"));
+    }
+
+    /// A move carrying more than one escape doubles each of them. The
+    /// doubling is per ESC, not a fixed prefix: whatever the caller hands in
+    /// must survive tmux's halving intact.
+    #[test]
+    fn every_escape_of_the_move_is_doubled() {
+        let payload = wrap_for_tmux("\x1b_Gf=100;AAAA\x1b\\");
+        let moved = prepend_tmux_move(&payload, "\x1b[1;1H\x1b[2;2H");
+        assert!(
+            moved.contains("\x1bPtmux;\x1b\x1b[1;1H\x1b\x1b[2;2H"),
+            "each escape of the move must be doubled, got {:?}",
+            moved
+                .find("\x1bPtmux;")
+                .map(|i| &moved[i..(i + 40).min(moved.len())])
+        );
     }
 
     /// A payload with no envelope — outside tmux, or not yet wrapped — comes

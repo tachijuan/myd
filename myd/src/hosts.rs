@@ -322,6 +322,28 @@ pub fn default_path() -> Option<PathBuf> {
     Some(base.join("myd").join("hosts.toml"))
 }
 
+/// `canonicalize`, or `None` when the path does not exist or cannot be read.
+fn canonicalize_opt(path: &str) -> Option<String> {
+    std::fs::canonicalize(path)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Whether `f` is the catalog entry for `path`, matching literal and canonical
+/// forms alike.
+///
+/// The same directory reaches the catalog under more than one string: a saved
+/// path keeps whatever the picker or the user wrote (`/var/…`), while a query
+/// is often canonicalized first (`/private/var/…` on macOS, where `/var` is a
+/// symlink). A single string comparison therefore misses real matches, and a
+/// recorded preference silently stops applying. `canonical` is the caller's
+/// `canonicalize(path)`, passed in so it is derived once and not per entry.
+fn dir_entry_matches(f: &SavedDir, path: &str, canonical: Option<&str>) -> bool {
+    f.path == path
+        || canonical == Some(f.path.as_str())
+        || canonicalize_opt(&f.path).as_deref() == Some(path)
+}
+
 impl HostCatalog {
     /// Load the catalog, or an empty one.
     ///
@@ -697,18 +719,10 @@ impl HostCatalog {
 
     /// The entry for `path`, matching canonical forms as well as literal ones.
     fn find_dir_mut(&mut self, path: &str) -> Option<&mut SavedDir> {
-        let canonical = std::fs::canonicalize(path)
-            .ok()
-            .map(|p| p.to_string_lossy().to_string());
-        self.favorites.iter_mut().find(|f| {
-            f.path == path
-                || canonical.as_deref() == Some(f.path.as_str())
-                || std::fs::canonicalize(&f.path)
-                    .ok()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .as_deref()
-                    == Some(path)
-        })
+        let canonical = canonicalize_opt(path);
+        self.favorites
+            .iter_mut()
+            .find(|f| dir_entry_matches(f, path, canonical.as_deref()))
     }
 
     /// Remember whether this directory should be browsed without measuring.
@@ -739,12 +753,10 @@ impl HostCatalog {
     /// as measured should stay measured even inside a shallow session. Folding
     /// both into `false` is what made `-s` evaporate on the first `Enter`.
     pub fn dir_shallow_pref(&self, path: &str) -> Option<bool> {
-        let canonical = std::fs::canonicalize(path)
-            .ok()
-            .map(|p| p.to_string_lossy().to_string());
+        let canonical = canonicalize_opt(path);
         self.favorites
             .iter()
-            .find(|f| f.path == path || canonical.as_deref() == Some(f.path.as_str()))
+            .find(|f| dir_entry_matches(f, path, canonical.as_deref()))
             .map(|f| f.shallow)
     }
 

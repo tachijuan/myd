@@ -554,6 +554,11 @@ mod tests {
     /// A non-image must be reported, not crash — and the exit code differs
     /// between the tools, which is why success is judged by status rather than a
     /// specific number.
+    ///
+    /// The file is binary garbage rather than plain text on purpose: timg grew
+    /// a text renderer, so a `.txt` now exits 0 with a blocky rendering of the
+    /// words and proves nothing about the rejection path. Garbage is refused by
+    /// both tools (timg exits 1, chafa exits 2 with "Unknown file format").
     #[test]
     fn a_non_image_is_reported_as_a_failure() {
         let caps = capabilities();
@@ -561,10 +566,10 @@ mod tests {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
-        let txt = dir.path().join("notanimage.txt");
-        std::fs::write(&txt, "hello").unwrap();
+        let junk = dir.path().join("notanimage.bin");
+        std::fs::write(&junk, [0x00, 0x01, 0x02, 0xff, b'g', b'a', b'r', b'b', b'a', b'g', b'e']).unwrap();
         assert!(matches!(
-            render(backend, &txt, 20, 10, 0, Protocol::Blocks),
+            render(backend, &junk, 20, 10, 0, Protocol::Blocks),
             Rendered::Failed(_)
         ));
     }

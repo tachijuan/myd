@@ -7,6 +7,18 @@ use std::path::PathBuf;
 /// while another reads it would race. They lock this for their duration.
 static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// The canonical form of a path, or the path itself when it cannot be resolved.
+///
+/// myd canonicalizes every directory it opens (macOS rewrites `/var` to
+/// `/private/var`, `/tmp` to `/private/tmp`), so the path a panel reports or a
+/// catalog stores is spelled differently from the raw `tempfile` path a test
+/// built — on any system whose temp dir sits under a symlink. Comparing the two
+/// spellings directly is what made these tests assume Linux path semantics;
+/// comparing canonical forms holds on every platform.
+fn canon(p: &std::path::Path) -> PathBuf {
+    p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
+}
+
 /// Helper to create a temp directory with a known file structure.
 fn create_test_structure() -> tempfile::TempDir {
     let dir = tempfile::TempDir::with_prefix("file-browser-test").unwrap();
@@ -1163,9 +1175,12 @@ fn test_opening_subdirectory_reuses_cached_sizes() {
     let d0 = dir.path().join("d0");
 
     // The root scan must have measured d0's children, not just d0 itself.
+    // The cache is keyed by resolved path — that is the spelling a later open
+    // looks sizes up by (and the one the walk now records under) — so check the
+    // canonical form, which on macOS differs from the raw tempdir path.
     let child = d0.join("inner");
     assert!(
-        root.size_cache.get(&child).is_some(),
+        root.size_cache.get(&canon(&child)).is_some(),
         "scanning the root should have cached nested directories"
     );
 
@@ -4278,6 +4293,11 @@ async fn in_progress_transfer_shows_a_ghost_then_updates_on_completion() {
     std::fs::write(&src, vec![7u8; 256 * 1024]).unwrap();
     let dest_dir = root.path().join("dest");
     std::fs::create_dir_all(&dest_dir).unwrap();
+    // The app canonicalizes the directory it opens, and a queued transfer's
+    // ghost is matched against that canonical root — so the destination must be
+    // the canonical path too. Built from the raw tempdir path it is a different
+    // spelling on macOS (`/var` → `/private/var`) and the ghost is filtered out.
+    let dest_dir = canon(&dest_dir);
 
     // Open the destination directory in the panel so we can watch it update.
     let mut app = FileBrowser::new(Some(dest_dir.clone()), None, false);
@@ -6762,7 +6782,11 @@ async fn clicking_the_sort_indicator_opens_a_menu() {
     let mut app = FileBrowser::new(Some(dir.path().to_path_buf()), None, false);
     settle(&mut app).await;
 
-    let backend = ratatui::backend::TestBackend::new(120, 30);
+    // Wide enough that the title's "Sort:" indicator is not clipped: the title
+    // ends with it, and the canonical macOS temp path (`/private/var/folders/…`)
+    // is far longer than the `/tmp/…` a Linux run produces, so at 120 columns
+    // the indicator falls off the right border and `sort_area` is never recorded.
+    let backend = ratatui::backend::TestBackend::new(180, 30);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render_for_test(f)).unwrap();
 
@@ -6799,7 +6823,10 @@ async fn the_sort_menu_can_be_dismissed() {
     let mut app = FileBrowser::new(Some(dir.path().to_path_buf()), None, false);
     settle(&mut app).await;
 
-    let backend = ratatui::backend::TestBackend::new(120, 30);
+    // Wide enough that the title's "Sort:" indicator is recorded rather than
+    // clipped off the right border — see the note in
+    // `clicking_the_sort_indicator_opens_a_menu`.
+    let backend = ratatui::backend::TestBackend::new(180, 30);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render_for_test(f)).unwrap();
 
@@ -9491,6 +9518,10 @@ async fn a_typed_path_is_honoured_after_browsing_the_list() {
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("projects/kanban");
     std::fs::create_dir_all(&target).unwrap();
+    // The picker resolves the field to the canonical path (`resolve_path`
+    // canonicalizes), so on macOS the opened directory is spelled
+    // `/private/var/…` rather than the raw tempdir path. Compare canonical.
+    let target = target.canonicalize().unwrap_or(target);
 
     let (_start, mut app) = picker_app().await;
 
@@ -9661,8 +9692,9 @@ async fn j_k_walk_the_actions_panel_and_enter_runs_one() {
     assert_eq!(picker(&app).action_cursor(), 0, "k walks back");
 
     // Enter on Go opens the highlighted entry, which is what the app's Confirm
-    // does — the panel hands that one back rather than duplicating it.
-    let want = picker(&app).selected().unwrap().path.clone();
+    // does — the panel hands that one back rather than duplicating it. The entry
+    // is stored under the raw path; the panel opens its canonical form.
+    let want = canon(&picker(&app).selected().unwrap().path);
     app.handle_key_for_test(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     settle(&mut app).await;
     assert_eq!(app.panel_current_dir(0), Some(want), "Go opens the entry");
@@ -11536,7 +11568,12 @@ async fn a_typed_path_is_remembered_for_next_time() {
     // Typing a full path is the slow way in; doing it once should be enough.
     // Opening a directory records it, so it is one keystroke away afterwards.
     let (cfg, dir, mut app) = favorites_app().await;
+    // The app records the canonicalized path, so on macOS (`/var` →
+    // `/private/var`) the stored entry is spelled differently from the raw
+    // tempdir path. Type and compare the canonical form: it is the same
+    // directory the app stores, whichever way `TMPDIR` is spelled.
     let target = dir.path().join("projects");
+    let target = target.canonicalize().unwrap_or(target);
 
     for c in target.to_string_lossy().chars() {
         app.handle_key_for_test(char_key(c));
@@ -11587,7 +11624,11 @@ async fn saving_a_remembered_path_keeps_its_history() {
     // Saving something history already recorded should promote that entry, not
     // create a second one or reset its visit count.
     let (_cfg, dir, mut app) = favorites_app().await;
+    // Canonical, so the typed path and the stored entry agree on macOS where
+    // the app rewrites `/var` to `/private/var`. See the note in
+    // `a_typed_path_is_remembered_for_next_time`.
     let target = dir.path().join("projects");
+    let target = target.canonicalize().unwrap_or(target);
 
     for c in target.to_string_lossy().chars() {
         app.handle_key_for_test(char_key(c));
@@ -12335,9 +12376,16 @@ async fn the_picker_accepts_a_tilde_path() {
     app.handle_key_for_test(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     settle(&mut app).await;
 
+    // The app canonicalizes the directory it opens, so on macOS (`/var` →
+    // `/private/var`) the panel resolves to a different spelling of the same
+    // directory than the raw tempdir path. Compare against the canonical form.
+    let mut expected = home.path().join("code/untest");
+    if let Ok(c) = expected.canonicalize() {
+        expected = c;
+    }
     assert_eq!(
         app.panel_current_dir(0),
-        Some(home.path().join("code/untest")),
+        Some(expected),
         "~/… must expand to the home directory, not the filesystem root"
     );
 }
@@ -12445,7 +12493,7 @@ async fn enter_navigates_into_a_directory_from_the_treemap() {
 
     assert_eq!(
         app.panel_current_dir(0),
-        Some(dir.path().join(&tile)),
+        Some(canon(&dir.path().join(&tile))),
         "Enter on a directory tile must open that directory, not consult the tree"
     );
 }
@@ -12702,7 +12750,10 @@ async fn browsing_does_not_fill_the_history() {
     );
 
     // Opening the same place through the picker *is* a choice, and is recorded.
+    // Canonical, so the typed path matches the entry the app stores on macOS
+    // (`/var` → `/private/var`); see `a_typed_path_is_remembered_for_next_time`.
     let target = root.path().join("alpha");
+    let target = target.canonicalize().unwrap_or(target);
     app.handle_key_for_test(char_key('g'));
     app.handle_key_for_test(char_key('d'));
     for c in target.to_string_lossy().chars() {
@@ -13122,12 +13173,22 @@ async fn s_during_a_shallow_scan_offers_to_measure() {
 /// Asserting on the mode there reads the directory the user just left.
 async fn settle_into(app: &mut FileBrowser, dir: &std::path::Path) {
     use myd::screen::Screen;
+    // The app canonicalizes the path it opens — macOS rewrites `/var` to
+    // `/private/var`, and a tempdir built under a symlinked `TMPDIR` therefore
+    // arrives spelled differently from the one the test constructed. Accept
+    // either spelling: the directory is the same directory whichever way the
+    // panel resolved it.
+    let want_canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     for _ in 0..400 {
         app.resolve_loading_for_test();
-        if matches!(app.current_screen(), Screen::Main(_))
-            && app.panel_current_dir(0).as_deref() == Some(dir)
-        {
-            return;
+        if matches!(app.current_screen(), Screen::Main(_)) {
+            let hit = match app.panel_current_dir(0).as_deref() {
+                Some(p) => p == dir || p == want_canonical.as_path(),
+                None => false,
+            };
+            if hit {
+                return;
+            }
         }
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
@@ -16865,11 +16926,21 @@ fn the_shallow_flag_survives_the_directory_picker() {
         "-s must reach the picker startup, not be discarded by -d"
     );
 
+    // Shallow is the default now, so a bare `-d` carries it through — the
+    // walk is what has to be asked for, and `--full` has to reach the picker
+    // exactly as `-s` does.
     let plain = Cli::try_parse_from(["myd", "-d"]).unwrap();
     assert_eq!(
         plain.startup(None),
+        Startup::Picker { shallow: true },
+        "a bare `myd -d` starts shallow, the walk being the opt-in"
+    );
+
+    let full = Cli::try_parse_from(["myd", "--full", "-d"]).unwrap();
+    assert_eq!(
+        full.startup(None),
         Startup::Picker { shallow: false },
-        "without -s the picker stays in full-traversal mode"
+        "--full must reach the picker startup, not be discarded by -d"
     );
 }
 
@@ -19826,14 +19897,15 @@ async fn h_at_the_root_reroots_one_level_up() {
         Screen::Main(s) => s.root_path().clone(),
         _ => PathBuf::from("<loading>"),
     };
-    assert_eq!(root(&app), deep);
+    // The panel canonicalizes the directory it opens, so compare canonical.
+    assert_eq!(root(&app), canon(&deep));
 
     // One press per level: the auto-expanded root must not eat the first `h`.
     app.handle_key_for_test(char_key('h'));
     settle(&mut app).await;
     assert_eq!(
         root(&app),
-        dir.path().join("a/b"),
+        canon(&dir.path().join("a/b")),
         "h at the root should re-root to the parent in a single press"
     );
 
@@ -19849,7 +19921,7 @@ async fn h_at_the_root_reroots_one_level_up() {
     // And it keeps going up.
     app.handle_key_for_test(char_key('h'));
     settle(&mut app).await;
-    assert_eq!(root(&app), dir.path().join("a"));
+    assert_eq!(root(&app), canon(&dir.path().join("a")));
 }
 
 /// Re-rooting replaces the screen rather than pushing one.
@@ -19915,7 +19987,12 @@ async fn descending_then_h_pops_rather_than_rerooting() {
         Screen::Main(s) => s.root_path().clone(),
         _ => PathBuf::from("<loading>"),
     };
-    assert_eq!(root, dir.path(), "h should return to where we descended from");
+    // The panel canonicalizes the directory it opens; compare canonical.
+    assert_eq!(
+        root,
+        canon(dir.path()),
+        "h should return to where we descended from"
+    );
 }
 
 /// Pressing `g` replaces the footer's key list with the chord's own keys.

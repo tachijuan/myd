@@ -1,10 +1,10 @@
-.TH "MYD" "1" "January 2027" "myd 1.10.2" "User Commands"
+.TH "MYD" "1" "January 2027" "myd 1.11.0" "User Commands"
 .SH NAME
 myd \- vi-like terminal file browser
 .SH SYNOPSIS
-\fBmyd\fR [\fB\-2\fR] [\fB\-s\fR] [\fIPATH\fR [\fIRIGHT\fR]]
+\fBmyd\fR [\fB\-2\fR] [\fB\-f\fR] [\fB\-s\fR] [\fIPATH\fR [\fIRIGHT\fR]]
 .br
-\fBmyd\fR [\fB\-s\fR] \fB\-d\fR
+\fBmyd\fR [\fB\-f\fR] \fB\-d\fR
 .br
 \fBmyd\fR [\fIPATH\fR] \fBsftp://\fR[\fIuser\fR@]\fIhost\fR[:\fIport\fR][:\fIpath\fR|/\fIpath\fR]
 .SH DESCRIPTION
@@ -23,6 +23,13 @@ A \fIPATH\fR that cannot be opened is reported and nothing starts, naming which
 of the three it was \(em no such directory, not a directory, or a directory that
 cannot be read. Earlier versions silently showed the picker instead, which was
 indistinguishable from the argument having been ignored.
+.PP
+Directories are listed without measuring their sizes. The recursive walk that
+gives each directory a total is the slowest part of opening one, so it is
+something you ask for rather than something you wait for: \fB\-\-full\fR
+(\fB\-f\fR) asks for it at start-up, \fBS\fR turns it on from inside a
+directory, and a directory whose mode you have set keeps it. See
+\fB\-\-shallow\fR below for what the default leaves out.
 .SH OPTIONS
 .TP
 .B \-2, \-\-dual
@@ -35,17 +42,31 @@ than opening a directory \(em the same list \fBg d\fR opens, which the letter
 matches. Cannot be combined with \fIPATH\fR, which would be supplying the
 destination the flag exists to ask for.
 .TP
+.B \-f, \-\-full
+Measure directory sizes as the trees open \(em the recursive walk that used to
+be the default. Worth it when the totals are the point: sorting by size, or
+finding out what is actually using the space. Slow over a network mount or a
+large archive, where the walk dominates opening a directory.
+.IP
+Describes the session rather than the one directory it opened on: a directory
+with a remembered preference of its own still opens that way, and \fBS\fR turns
+measuring back off from inside a directory. Applies to both panes of a split,
+and carries through \fB\-d\fR to whichever directory the picker chooses.
+Cannot be combined with \fB\-\-shallow\fR.
+.TP
 .B \-s, \-\-shallow
 Browse without measuring directory sizes, as though \fBS\fR had been pressed on
-arrival. Applies to both panes of a split. Useful over a network mount or a
-large archive, where the recursive walk is the slowest part of opening a
-directory and is rarely worth waiting for just to look around.
+arrival. This is how myd starts when no traversal flag is given, so the flag is
+kept for scripts and habit rather than to ask for anything; it applies to both
+panes of a split either way.
 .IP
-Combines with \fB\-d\fR: the flag describes the session, so it carries through
-the picker to whichever directory you choose from it. The picker's path field
-names the mode it will use \(em \fBshallow\fR or \fBfull\fR \(em so which way a
-path will open is visible before \fBEnter\fR. A directory with a remembered
-preference of its own keeps it; the flag supplies the default for the rest.
+Describes the session rather than the one directory it opened on: drilling into
+a subdirectory does not fall back to the walk the mode exists to avoid. A
+directory with a remembered preference of its own keeps it, and the rest open
+this way until \fBS\fR says otherwise. Combines with \fB\-d\fR for the same
+reason, and the picker's path field names the mode it will use \(em \fBshallow\fR
+or \fBfull\fR \(em so which way a path will open is visible before \fBEnter\fR.
+Cannot be combined with \fB\-\-full\fR, which asks the opposite.
 .TP
 .B \-h, \-\-help
 Print a usage summary and exit.
@@ -582,7 +603,8 @@ over a large archive or a network mount it is not worth waiting for merely to
 look around. In shallow mode directory sizes read as unknown \(em a dash and an
 empty bar, exactly as remote directories do \(em and sort last rather than
 masquerading as small. The title bar reads \fBSHALLOW\fR so a tree of dashes is
-never mistaken for a broken one.
+never mistaken for a broken one. Shallow is how myd starts now, so pressing
+\fBS\fR is the way to ask for the walk rather than the way to avoid it.
 .IP
 Turning measuring back on asks first, since that is the walk you avoided. The
 choice is remembered per directory in \fB~/.config/myd/hosts.toml\fR, so

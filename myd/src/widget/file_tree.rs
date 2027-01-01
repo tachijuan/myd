@@ -327,7 +327,21 @@ fn load_children(
                 len
             }
             // No listing size (a local directory): compute it.
-            None if entry.is_dir => source.dir_size(&entry.path, cache, cancel, progress),
+            //
+            // Walk the *resolved* path, not the listing's: the walk also tallies
+            // each file's category against its containing directories, and those
+            // tallies are looked up by `resolved_path` (the treemap colours a
+            // directory by its dominant content). The two spellings diverge
+            // whenever the directory sits under a symlink — macOS `/var` and
+            // `/tmp`, or any link the user made — and a tally recorded under the
+            // listing's path is invisible to a lookup by the resolved one, which
+            // left every tile neutral. Walking the resolved path keys the
+            // categories (and the nested sizes) the same way everything else in
+            // the cache is keyed, and walks a symlinked directory's target rather
+            // than possibly just the link.
+            None if entry.is_dir => {
+                source.dir_size(&entry.resolved_path, cache, cancel, progress)
+            }
             None => {
                 let size = source.file_size(&entry.path);
                 if let Some(p) = progress {

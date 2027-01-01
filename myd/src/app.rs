@@ -369,11 +369,12 @@ pub struct FileBrowser {
     /// the repaint is the only order that leaves both on screen.
     reflush_after_repaint: Option<(String, String)>,
     /// How to browse a directory that has no remembered traversal mode of its
-    /// own. Seeded from `-s` and moved by the `S` toggle.
+    /// own. Seeded from the startup traversal mode — shallow, unless `--full`
+    /// asked for the walk — and moved by the `S` toggle.
     ///
-    /// `-s` is a statement about this session, not about the one directory it
+    /// The mode is a statement about this session, not about the one directory it
     /// opened on: drilling into a subdirectory used to fall back to a full scan,
-    /// which is exactly the recursive walk the flag was asking to avoid. A
+    /// which is exactly the recursive walk a shallow start was asking to avoid. A
     /// directory with a recorded preference still wins over this.
     shallow_default: bool,
     /// Whether a recorded shallow preference may still re-open a loaded tree.
@@ -557,14 +558,19 @@ struct PendingTransferBatch {
 }
 
 impl FileBrowser {
-    /// Build the app. `left`/`right` are the two panels' starting directories;
-    /// dual mode is enabled by the `--dual` flag *or* by supplying a right path.
+    /// Build the app with measured directory sizes. `left`/`right` are the two
+    /// panels' starting directories; dual mode is enabled by the `--dual` flag
+    /// *or* by supplying a right path.
+    ///
+    /// This is the shape `--full` asks for, and what the tests build a measuring
+    /// session from. A bare `myd` starts shallow, so it does not go through here:
+    /// the command line's traversal mode reaches [`Self::new_shallow`] directly.
     pub fn new(left: Option<PathBuf>, right: Option<PathBuf>, dual: bool) -> Self {
         Self::new_shallow(left, right, dual, false)
     }
 
-    /// As [`Self::new`], opening every panel without measuring directory sizes
-    /// when `shallow` — the `-s` flag.
+    /// Build the app, opening every panel without measuring directory sizes when
+    /// `shallow` — which is what a bare `myd` does, and what `-s` still asks for.
     ///
     /// Applies to both panes: the flag says how you want to browse, and a split
     /// where one side measured and the other did not would be arbitrary. A
@@ -683,12 +689,13 @@ impl FileBrowser {
         Self::new_on_picker_shallow(false)
     }
 
-    /// As [`Self::new_on_picker`], carrying the `-s` flag into the session.
+    /// As [`Self::new_on_picker`], carrying the session's traversal mode in.
     ///
-    /// `-d` opens nothing, so there is no panel for the flag to apply to yet —
+    /// `-d` opens nothing, so there is no panel for the mode to apply to yet —
     /// but it still describes how the directory the picker eventually chooses
     /// should be opened. Dropping it here made `myd -s -d` measure everything,
-    /// which is exactly what `-s` was asked to prevent.
+    /// which is exactly what a shallow session was asked to prevent; the same
+    /// argument runs the other way for `myd --full -d`.
     pub fn new_on_picker_shallow(shallow: bool) -> Self {
         // No panels yet: the picker has to list the saved directories and hosts,
         // and the catalog is not read until the app is built. Starting a panel on
