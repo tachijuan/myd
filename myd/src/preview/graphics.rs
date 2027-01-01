@@ -878,11 +878,13 @@ const MAX_OVERSAMPLED_CELLS: u16 = 300;
 
 /// The geometry to ask a renderer for, given the cells the image will occupy.
 ///
-/// Returns a larger box than the pane so the raster has enough pixels for a cell
-/// bigger than the renderer assumes — 37 rows of a 30px retina cell need 1110
-/// pixels, where an 18px assumption yields 666. Bounded at both ends: saturating,
-/// so a very large pane cannot wrap the multiplication, and capped, so it cannot
-/// ask for a raster whose cost outweighs what the screen can show.
+/// Returns a box whose implied pixel dimensions match the pane's real ones: for
+/// a cell bigger than the renderer assumes, that is more pixels than the raw
+/// cell counts imply — 37 rows of a 30px retina cell need 1110 pixels, where an
+/// 18px assumption yields 666 — and for a smaller cell, fewer, so the raster
+/// comes out the pane's size instead of overflowing it. Bounded at both ends:
+/// saturating, so a very large pane cannot wrap the multiplication, and capped,
+/// so it cannot ask for a raster whose cost outweighs what the screen can show.
 pub fn oversampled_geometry(cols: u16, rows: u16) -> (u16, u16) {
     // Scale both axes by the same factor, so the aspect ratio of the request is
     // unchanged — scaling them independently would ask for a differently-shaped
@@ -947,14 +949,18 @@ const ASSUMED_REAL_CELL_H: u32 = 28;
 /// Scale one axis so timg's assumed cell lands on the real pixel size.
 ///
 /// `cells * real / assumed` is the geometry whose implied pixel box equals the
-/// pane's actual one. Never smaller than the pane: a cell smaller than the
-/// assumption would otherwise shrink the request and waste resolution.
+/// pane's actual one — in either direction. A cell wider than the assumption
+/// asks for more geometry; a narrower or shorter one asks for less, and up-only
+/// scaling would leave the request *larger* than the pane: a 7px cell asked for
+/// at 9 produces a raster a third wider than the window, drawn over everything.
+/// Never zero unless the pane is: a pane too narrow to divide is still one
+/// cell of request, but an un-laid-out pane stays zero and says so.
 fn scale_axis(cells: u16, real: u32, assumed: u32) -> u16 {
-    if real <= assumed {
+    if cells == 0 || real == assumed {
         return cells;
     }
     let scaled = u32::from(cells) * real / assumed;
-    scaled.min(u32::from(u16::MAX)) as u16
+    scaled.clamp(1, u32::from(u16::MAX)) as u16
 }
 
 /// Rows to ask timg for when rendering sixel into a pane of `rows` rows.
@@ -1170,13 +1176,21 @@ pub fn is_complete(payload: &str) -> bool {
 /// the image is anchored there, and no redraw of tmux's own can slip
 /// between the two.
 ///
+/// The move goes immediately after the `tmux;` marker, *before* the chunk's
+/// doubled leading escape: the doubled pair is what the terminal recognises
+/// once tmux has stripped its wrapper, and splitting the pair — inserting
+/// between its two halves — left a dangling escape in front of the move and
+/// the terminal printed the whole image as text. At the head of the content
+/// the move is a complete escape in its own right, and the pair that
+/// follows is exactly the one that always worked.
+///
 /// A payload carrying no envelope comes back unchanged; the caller has
 /// already wrapped it by then, or is outside tmux and writes moves raw.
 pub fn prepend_tmux_move(payload: &str, move_escape: &str) -> String {
-    const ENVELOPE: &str = "\x1bPtmux;\x1b";
-    match payload.find(ENVELOPE) {
+    const MARKER: &str = "\x1bPtmux;";
+    match payload.find(MARKER) {
         Some(pos) => {
-            let at = pos + ENVELOPE.len();
+            let at = pos + MARKER.len();
             let mut out = String::with_capacity(payload.len() + move_escape.len());
             out.push_str(&payload[..at]);
             out.push_str(move_escape);
@@ -1521,8 +1535,14 @@ mod tests {
             geometry_for(Some((16, 32)), 80, 40),
             (80 * 16 / 9, 40 * 32 / 18)
         );
-        // A cell at or below timg's assumption needs no scaling on either axis.
+        // A cell at timg's assumption needs no scaling on either axis.
         assert_eq!(geometry_for(Some((9, 18)), 80, 40), (80, 40));
+        // A smaller cell scales down: asking at the assumed size would ask for
+        // a raster wider and taller than the pane, drawn over everything.
+        assert_eq!(
+            geometry_for(Some((7, 15)), 80, 40),
+            (80 * 7 / 9, 40 * 15 / 18)
+        );
         // Nothing measured: columns alone, and the row hedge.
         assert_eq!(geometry_for(None, 80, 40), (80, 30));
     }
@@ -1897,10 +1917,10 @@ mod tests {
     fn the_scaled_geometry_matches_the_panes_pixel_box() {
         // The arithmetic, checkable without a terminal to measure.
         fn ask(cells: u16, real: u32, assumed: u32) -> u16 {
-            if real <= assumed {
+            if real == assumed {
                 return cells;
             }
-            ((u32::from(cells) * real / assumed).min(u32::from(u16::MAX))) as u16
+            (u32::from(cells) * real / assumed).clamp(1, u32::from(u16::MAX)) as u16
         }
 
         // A 14x34 cell, as measured on the machine that reported this.
@@ -1917,12 +1937,17 @@ mod tests {
             assert!(px_h * 100 / pane_h >= 95, "{cols}x{rows}: too small");
         }
 
-        // A cell no larger than the assumption needs no scaling — asking for
-        // less than the pane would waste resolution.
+        // A cell smaller than the assumption scales down with it: asking at
+        // the assumed size would produce a raster larger than the pane — a
+        // 7x15 cell at 9x18 asks for a third too much — and the image would
+        // be drawn over everything outside the pane.
         assert_eq!(ask(37, 18, 18), 37);
-        assert_eq!(ask(37, 10, 18), 37);
+        assert_eq!(ask(37, 10, 18), 20);
+        assert_eq!(ask(80, 7, 9), 62);
         // And it cannot overflow.
         assert_eq!(ask(u16::MAX, 1000, 18), u16::MAX);
+        // Never zero, however narrow the pane.
+        assert_eq!(ask(1, 7, 9), 1);
     }
 
     /// A pane close to the integer limit must not wrap into a tiny request, and a
@@ -2300,15 +2325,21 @@ mod tests {
         let payload = wrap_for_tmux("\x1b_Gf=100;AAAA\x1b\\\x1b_Gf=100;BBBB\x1b\\");
         let moved = prepend_tmux_move(&payload, "\x1b[4;6H");
 
-        // The move sits after the first envelope's opening and before the
-        // first chunk's content.
+        // The move sits immediately after the `tmux;` marker — before the
+        // chunk's doubled leading escape, which the terminal recognises only
+        // as a pair — and ahead of the first chunk's content.
         let first = moved.find("\x1b_G").expect("first chunk");
         let move_at = moved.find("\x1b[4;6H").expect("the move");
         assert!(move_at < first, "the move must precede the first chunk");
         assert!(
-            moved[..move_at].ends_with("\x1bPtmux;\x1b"),
+            moved[..move_at].ends_with("\x1bPtmux;"),
             "the move must be inside the envelope, got {:?}",
             &moved[..(move_at + 8).min(moved.len())]
+        );
+        // And the pair the move precedes must stay whole.
+        assert!(
+            moved[move_at + "\x1b[4;6H".len()..].starts_with("\x1b\x1b_G"),
+            "the chunk's doubled escape must stay paired after the move"
         );
 
         // Both chunks survive, and only the first envelope carries the move.
