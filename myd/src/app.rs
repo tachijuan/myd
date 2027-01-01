@@ -2720,16 +2720,71 @@ impl FileBrowser {
             self.erase_graphics(old);
         }
 
-        // Place the cursor at the top-left of the hole: every protocol draws from
-        // the cursor position.
-        let placed = format!("\x1b[{};{}H", area.y + 1, area.x + 1);
-        if self.write_graphics(&placed) && self.write_graphics(&payload) {
+        // Place the cursor at the top-left of the hole: every protocol draws
+        // from the cursor position.
+        //
+        // Under tmux a bare move cannot travel on its own: tmux forwards
+        // passthrough content at its own output cursor and ignores the pane
+        // cursor a bare move sets — which is what anchored images wherever
+        // the multiplexer's redraw happened to end, outside the hole. The
+        // move rides inside the first envelope instead, in window
+        // coordinates (the pane's origin added), so it is forwarded
+        // atomically with the image and takes effect where the outer
+        // terminal will actually draw it.
+        let mut placed = format!("\x1b[{};{}H", area.y + 1, area.x + 1);
+        let mut payload = payload;
+        if std::env::var_os("TMUX").is_some()
+            && matches!(
+                crate::preview::graphics::protocol(),
+                crate::preview::graphics::Protocol::Kitty
+                    | crate::preview::graphics::Protocol::Iterm2
+            )
+        {
+            let (dx, dy) = Self::tmux_pane_offset();
+            let move_escape = format!("\x1b[{};{}H", area.y + 1 + dy, area.x + 1 + dx);
+            if !payload.starts_with("\x1bPtmux;") {
+                payload = crate::preview::graphics::wrap_for_tmux(&payload);
+            }
+            payload = crate::preview::graphics::prepend_tmux_move(&payload, &move_escape);
+            placed.clear();
+        }
+        if (placed.is_empty() || self.write_graphics(&placed)) && self.write_graphics(&payload) {
             self.preview_graphics_shown = Some(stamp);
             // If the erase above asked for a full repaint, the image just
             // written has to be re-sent after it. See `redraw_pending_under_image`.
             if self.force_repaint {
                 self.reflush_after_repaint = Some((placed, payload));
             }
+        }
+    }
+
+    /// The pane's origin inside its window, as tmux itself reports it.
+    ///
+    /// Passthrough content executes in the outer terminal's coordinate
+    /// space, so a pane-local hole needs the pane's origin added to it.
+    /// `(0, 0)` when the query fails: a single-pane session sits at the
+    /// origin anyway, and a wrong offset beats no image at all.
+    ///
+    /// The `tmux` CLI resolves the calling pane from `$TMUX`, so no target
+    /// is passed. Once per image, not once per frame.
+    fn tmux_pane_offset() -> (u16, u16) {
+        let out = std::process::Command::new("tmux")
+            .args(["display-message", "-p", "#{pane_left};#{pane_top}"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success());
+        let Some(out) = out else {
+            return (0, 0);
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut fields = text.trim().split(';').map(str::trim);
+        let left = fields.next().and_then(|v| v.parse::<u32>().ok());
+        let top = fields.next().and_then(|v| v.parse::<u32>().ok());
+        match (left, top) {
+            (Some(l), Some(t)) => (l as u16, t as u16),
+            _ => (0, 0),
         }
     }
 
@@ -2788,10 +2843,23 @@ impl FileBrowser {
         use std::io::Write;
 
         // Cursor positioning is ordinary CSI that tmux handles itself; only the
-        // image-carrying sequences need the envelope.
+        // image-carrying sequences need the envelope. A payload that already
+        // rides one — wrapped here earlier, or by the renderer — must not be
+        // wrapped twice: tmux strips one layer and the terminal would see the
+        // other as literal text.
         let needs_wrap = payload.contains("\x1b_") || payload.contains("\x1b]");
+        if std::env::var_os("MYD_DEBUG_RENDER").is_some() {
+            eprintln!(
+                "WRAPDBG: needs_wrap={} tmux={} proto={:?} head={:?}",
+                needs_wrap,
+                std::env::var_os("TMUX").is_some(),
+                graphics::protocol(),
+                &payload.as_bytes()[..payload.len().min(24)],
+            );
+        }
+        let already_wrapped = payload.starts_with("\x1bPtmux;");
         let body = match (
-            needs_wrap && std::env::var_os("TMUX").is_some(),
+            needs_wrap && !already_wrapped && std::env::var_os("TMUX").is_some(),
             graphics::protocol(),
         ) {
             (true, Protocol::Kitty) | (true, Protocol::Iterm2) => {
@@ -5270,6 +5338,15 @@ impl FileBrowser {
                     Action::GoParent => current.go_parent(),
                     Action::Refresh => current.refresh(),
                     Action::ToggleSort => {
+                        // A scan still running has no order to cycle — but `s`
+                        // is the key a person reaches for while it runs, and
+                        // the redirect to shallow is the useful thing it can
+                        // do there. `S` has always done it; the caseless key
+                        // does too.
+                        if current.is_loading() {
+                            self.toggle_shallow();
+                            return true;
+                        }
                         let result = current.toggle_sort();
                         // Remember the order for screens opened later, so it
                         // survives navigation the same way the view and info

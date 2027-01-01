@@ -113,8 +113,10 @@ impl ScreenState for LoadingState {
 
         // Clamp the dialog to the available area — a terminal smaller than the
         // dialog would otherwise put it outside the buffer and panic on render.
+        // Eight rows: title, path, tally, the two key hints, and the blank
+        // lines above and below them.
         let dialog_w = 54.min(area.width);
-        let dialog_h = 7.min(area.height);
+        let dialog_h = 8.min(area.height);
         let center = Rect::new(
             area.x + area.width.saturating_sub(dialog_w) / 2,
             area.y + area.height.saturating_sub(dialog_h) / 2,
@@ -133,6 +135,16 @@ impl ScreenState for LoadingState {
         let dirs = self.progress.dirs();
         let used = crate::utils::sizes::format_size(self.progress.bytes());
 
+        // The scan's own out: people watch a full walk start and reach for
+        // the key that skips it, and until now nothing on the screen said
+        // the key existed. The hint names the mode-appropriate action —
+        // `s` turns a walk into a list, and a list into a walk.
+        let measure_hint = if self.source.is_shallow() {
+            "    Press s or S to measure instead"
+        } else {
+            "    Press s or S to list without measuring"
+        };
+
         let lines = vec![
             Line::from(""),
             Line::from(vec![
@@ -149,6 +161,7 @@ impl ScreenState for LoadingState {
                 Style::default().fg(Color::White),
             )]),
             Line::from(vec![Span::raw("    Press q or Esc to cancel")]),
+            Line::from(vec![Span::raw(measure_hint)]),
             Line::from(""),
         ];
 

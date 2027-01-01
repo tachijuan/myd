@@ -21559,3 +21559,75 @@ fn two_launches_leave_exactly_one_editor_comment() {
         "the commented-out entry must not read as a setting"
     );
 }
+
+/// The startup scan is a scan like any other: `s` turns it shallow before it
+/// finishes, and the dialog says so while it runs.
+#[tokio::test]
+async fn s_during_the_startup_scan_turns_it_shallow() {
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    for d in 0..10 {
+        let sub = root_path.join(format!("d{d:02}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        for f in 0..20 {
+            std::fs::write(sub.join(format!("f{f:02}")), vec![0u8; 64]).unwrap();
+        }
+    }
+    let cfg = tempfile::tempdir().unwrap();
+    let mut app = FileBrowser::new(Some(root_path.clone()), None, false);
+    app.set_hosts_for_test(myd::hosts::HostCatalog::load_from_unseeded(
+        &cfg.path().join("hosts.toml"),
+    ));
+
+    // The dialog names the key while the walk is still running.
+    let out = screen_text(&mut app, 120, 40);
+    assert!(
+        out.contains("Press s or S to list without measuring"),
+        "the scan dialog must document the out:\n{out}"
+    );
+
+    // Press `s` — the caseless key a person reaches for — immediately, before
+    // the startup scan has resolved at all.
+    app.handle_key_for_test(char_key('s'));
+    assert!(
+        matches!(app.current_screen(), Screen::Loading(_)),
+        "the redirect replaces the scan with another scan"
+    );
+
+    for _ in 0..400 {
+        app.tick_for_test();
+        app.resolve_loading_for_test();
+        if matches!(app.current_screen(), Screen::Main(_)) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        tree_is_shallow(&app),
+        "the startup scan must come back unmeasured"
+    );
+}
+
+/// The hint on a shallow scan names the other direction: `s` measures.
+#[tokio::test]
+async fn the_shallow_scan_dialog_documents_measuring() {
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    for d in 0..50 {
+        let sub = root_path.join(format!("d{d:02}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        for f in 0..50 {
+            std::fs::write(sub.join(format!("f{f:02}")), vec![0u8; 32]).unwrap();
+        }
+    }
+    let cfg = tempfile::tempdir().unwrap();
+    let mut app = FileBrowser::new_shallow(Some(root_path), None, false, true);
+    app.set_hosts_for_test(myd::hosts::HostCatalog::load_from_unseeded(
+        &cfg.path().join("hosts.toml"),
+    ));
+    let out = screen_text(&mut app, 120, 40);
+    assert!(
+        out.contains("Press s or S to measure instead"),
+        "a shallow scan's dialog must offer the walk:\n{out}"
+    );
+}

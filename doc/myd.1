@@ -1,4 +1,4 @@
-.TH "MYD" "1" "January 2027" "myd 1.10.0" "User Commands"
+.TH "MYD" "1" "January 2027" "myd 1.10.1" "User Commands"
 .SH NAME
 myd \- vi-like terminal file browser
 .SH SYNOPSIS
@@ -588,9 +588,11 @@ Turning measuring back on asks first, since that is the walk you avoided. The
 choice is remembered per directory in \fB~/.config/myd/hosts.toml\fR, so
 somewhere you have decided not to measure opens that way next time. It can also
 be set from the \fBgd\fR picker's actions panel, without opening the directory
-at all. \fBS\fR works while a directory is still being scanned, too: pressed
-during a scan it cancels the walk and re-lists the directory unmeasured, so a
-full traversal started by accident can be abandoned the moment it is noticed.
+at all. Both \fBS\fR and \fBs\fR work while a directory is still being
+scanned: pressed during a scan they cancel the walk and re-list the directory
+unmeasured, so a full traversal started by accident can be abandoned the moment
+it is noticed, and the scan dialog names the key while it runs. On a scan that
+is already shallow, \fBs\fR offers the walk instead.
 .IP
 A pane that is already shallow stays shallow as you walk into subdirectories,
 whatever those directories have remembered: what the pane shows is what it does,

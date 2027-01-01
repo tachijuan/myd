@@ -1158,6 +1158,35 @@ pub fn is_complete(payload: &str) -> bool {
 /// An OSC terminated by BEL is re-terminated with `ESC \` on the way through:
 /// BEL inside a passthrough wrapper is not reliably recognised, and iTerm2's
 /// inline-image sequence is BEL-terminated.
+/// Insert `move_escape` inside the first tmux passthrough envelope of
+/// `payload`, so a cursor move is forwarded atomically with the first image
+/// chunk instead of arriving on its own.
+///
+/// tmux forwards passthrough content at its own output cursor and ignores
+/// the pane cursor a bare move sets — which is what anchored images
+/// wherever the multiplexer's redraw happened to end, outside the hole.
+/// Moving inside the envelope makes the move part of the forwarded content:
+/// it executes in the outer terminal's coordinate space, immediately before
+/// the image is anchored there, and no redraw of tmux's own can slip
+/// between the two.
+///
+/// A payload carrying no envelope comes back unchanged; the caller has
+/// already wrapped it by then, or is outside tmux and writes moves raw.
+pub fn prepend_tmux_move(payload: &str, move_escape: &str) -> String {
+    const ENVELOPE: &str = "\x1bPtmux;\x1b";
+    match payload.find(ENVELOPE) {
+        Some(pos) => {
+            let at = pos + ENVELOPE.len();
+            let mut out = String::with_capacity(payload.len() + move_escape.len());
+            out.push_str(&payload[..at]);
+            out.push_str(move_escape);
+            out.push_str(&payload[at..]);
+            out
+        }
+        None => payload.to_string(),
+    }
+}
+
 pub fn wrap_for_tmux(payload: &str) -> String {
     let mut out = String::with_capacity(payload.len() + payload.len() / 8);
     for seq in split_sequences(payload) {
@@ -2260,6 +2289,40 @@ mod tests {
         assert!(wrapped.starts_with("\x1bPtmux;"));
         assert!(wrapped.ends_with("\x1b\\"));
         assert!(wrapped.contains("\x1b\x1b_G"));
+    }
+
+    /// The placement move rides inside the first envelope, so tmux forwards
+    /// it atomically with the first image chunk — a bare move is consumed by
+    /// tmux as the pane cursor and never reaches the outer terminal, which
+    /// is what anchored images wherever the multiplexer's redraw ended.
+    #[test]
+    fn the_placement_move_rides_inside_the_first_envelope() {
+        let payload = wrap_for_tmux("\x1b_Gf=100;AAAA\x1b\\\x1b_Gf=100;BBBB\x1b\\");
+        let moved = prepend_tmux_move(&payload, "\x1b[4;6H");
+
+        // The move sits after the first envelope's opening and before the
+        // first chunk's content.
+        let first = moved.find("\x1b_G").expect("first chunk");
+        let move_at = moved.find("\x1b[4;6H").expect("the move");
+        assert!(move_at < first, "the move must precede the first chunk");
+        assert!(
+            moved[..move_at].ends_with("\x1bPtmux;\x1b"),
+            "the move must be inside the envelope, got {:?}",
+            &moved[..(move_at + 8).min(moved.len())]
+        );
+
+        // Both chunks survive, and only the first envelope carries the move.
+        assert_eq!(moved.matches("\x1b_G").count(), 2);
+        assert_eq!(moved.matches("\x1b[4;6H").count(), 1);
+        assert!(moved.ends_with("\x1b\\"));
+    }
+
+    /// A payload with no envelope — outside tmux, or not yet wrapped — comes
+    /// back untouched rather than gaining a stray escape.
+    #[test]
+    fn a_payload_without_an_envelope_is_left_alone() {
+        let raw = "\x1b_Gf=100;AAAA\x1b\\";
+        assert_eq!(prepend_tmux_move(raw, "\x1b[4;6H"), raw);
     }
 
     /// The defect this rewrite exists for: a kitty image is a chain of escape
