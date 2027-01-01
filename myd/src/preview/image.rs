@@ -156,9 +156,11 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    /// The renderer to use for `path`, if any.
-    pub fn backend_for(&self, path: &Path) -> Option<Backend> {
-        if crate::utils::filetype::is_pdf(path) {
+    /// The renderer to use for a file, if any. `is_pdf` says whether the
+    /// file is a PDF — by name or by its bytes, the dispatch decides and
+    /// hands over the answer.
+    pub fn backend_for(&self, is_pdf: bool) -> Option<Backend> {
+        if is_pdf {
             // chafa is not a fallback here: it has no PDF loader, so trying it
             // would only produce a confusing error.
             return (self.timg && self.timg_pdf).then_some(Backend::Timg);
@@ -172,9 +174,9 @@ impl Capabilities {
         }
     }
 
-    /// Why `path` has no renderer, phrased for the pane.
-    pub fn explain_missing(&self, path: &Path) -> String {
-        if crate::utils::filetype::is_pdf(path) {
+    /// Why this file has no renderer, phrased for the pane.
+    pub fn explain_missing(&self, is_pdf: bool) -> String {
+        if is_pdf {
             if self.timg && !self.timg_pdf {
                 return "This timg was built without PDF support.".to_string();
             }
@@ -439,7 +441,6 @@ fn run_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     #[test]
     fn a_missing_binary_probes_as_absent() {
@@ -455,15 +456,11 @@ mod tests {
             chafa: true,
             timg_pdf: false,
         };
-        let pdf = PathBuf::from("/tmp/x.pdf");
-        assert_eq!(caps.backend_for(&pdf), None);
-        assert!(caps.explain_missing(&pdf).contains("cannot render PDFs"));
+        assert_eq!(caps.backend_for(true), None);
+        assert!(caps.explain_missing(true).contains("cannot render PDFs"));
 
         // The same machine still renders images perfectly well.
-        assert_eq!(
-            caps.backend_for(Path::new("/tmp/x.png")),
-            Some(Backend::Chafa)
-        );
+        assert_eq!(caps.backend_for(false), Some(Backend::Chafa));
     }
 
     #[test]
@@ -473,22 +470,15 @@ mod tests {
             chafa: false,
             timg_pdf: false,
         };
-        assert_eq!(no_pdf.backend_for(Path::new("/tmp/x.pdf")), None);
-        assert!(
-            no_pdf
-                .explain_missing(Path::new("/tmp/x.pdf"))
-                .contains("without PDF support")
-        );
+        assert_eq!(no_pdf.backend_for(true), None);
+        assert!(no_pdf.explain_missing(true).contains("without PDF support"));
 
         let with_pdf = Capabilities {
             timg: true,
             chafa: false,
             timg_pdf: true,
         };
-        assert_eq!(
-            with_pdf.backend_for(Path::new("/tmp/x.pdf")),
-            Some(Backend::Timg)
-        );
+        assert_eq!(with_pdf.backend_for(true), Some(Backend::Timg));
     }
 
     /// timg is preferred wherever both are available.
@@ -499,17 +489,14 @@ mod tests {
             chafa: true,
             timg_pdf: true,
         };
-        assert_eq!(
-            both.backend_for(Path::new("/tmp/x.png")),
-            Some(Backend::Timg)
-        );
+        assert_eq!(both.backend_for(false), Some(Backend::Timg));
     }
 
     #[test]
     fn nothing_installed_yields_no_backend() {
         let caps = Capabilities::default();
-        assert_eq!(caps.backend_for(Path::new("/tmp/x.png")), None);
-        assert!(caps.explain_missing(Path::new("/tmp/x.png")).contains("timg"));
+        assert_eq!(caps.backend_for(false), None);
+        assert!(caps.explain_missing(false).contains("timg"));
     }
 
     /// Geometry is not optional for timg: without `-g` it tries to query the
@@ -545,7 +532,7 @@ mod tests {
     #[test]
     fn a_real_render_parses_into_lines() {
         let caps = capabilities();
-        let Some(backend) = caps.backend_for(Path::new("x.png")) else {
+        let Some(backend) = caps.backend_for(false) else {
             return; // no renderer here
         };
         let img = Path::new("/usr/share/pixmaps/ubuntu-logo-text.png");
@@ -568,7 +555,7 @@ mod tests {
     #[test]
     fn a_non_image_is_reported_as_a_failure() {
         let caps = capabilities();
-        let Some(backend) = caps.backend_for(Path::new("x.png")) else {
+        let Some(backend) = caps.backend_for(false) else {
             return;
         };
         let dir = tempfile::tempdir().unwrap();

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::hosts::{HostCatalog, SavedHost};
 use crate::keybinding::{Action, KeyBindingHandler};
-use crate::panel::Panel;
+use crate::panel::{Panel, PanelBusy};
 use crate::screen::{FooterMode, Screen, SortMode};
 use crate::transfer::TransferQueue;
 use crate::utils::sizes::CancelToken;
@@ -1081,20 +1081,22 @@ impl FileBrowser {
         // A pane waiting on a long operation draws its own overlay, inside its
         // own column. That containment is the point: the other pane stays
         // visible and usable, which an app-wide modal made impossible.
-        let busy_areas: Vec<(Rect, &'static str, Option<crate::widget::progress::OpProgress>)> =
-            self.panels
-                .iter()
-                .enumerate()
-                .filter_map(|(i, panel)| {
-                    let busy = panel.busy.as_ref()?;
-                    let area = self.panel_areas.get(i).copied()?;
-                    Some((area, busy.verb, busy.progress.clone()))
-                })
-                .collect();
-        for (area, verb, progress) in busy_areas {
-            let overlay = match &progress {
-                Some(p) => ProgressOverlay::for_operation(verb, p),
-                None => ProgressOverlay::new().with_message(verb),
+        let busy_areas: Vec<(Rect, &PanelBusy)> = self
+            .panels
+            .iter()
+            .enumerate()
+            .filter_map(|(i, panel)| {
+                let busy = panel.busy.as_ref()?;
+                let area = self.panel_areas.get(i).copied()?;
+                Some((area, busy))
+            })
+            .collect();
+        for (area, busy) in busy_areas {
+            let overlay = match &busy.progress {
+                Some(p) => ProgressOverlay::for_operation(busy.verb, p),
+                // Nothing to measure: the wait has to prove it is alive on its
+                // own, so it gets the spinner, the elapsed time and the way out.
+                None => ProgressOverlay::waiting(busy.verb, busy.detail.as_deref(), busy.started),
             };
             overlay.render(f, area);
         }
@@ -3951,6 +3953,11 @@ impl FileBrowser {
     /// walking the tree, which is the slowest thing this app does and the reason
     /// the user turned it off, so it asks first rather than freezing on a
     /// keystroke.
+    ///
+    /// Works during a scan too: `S` while a directory is still loading
+    /// redirects that scan, which is the moment a full traversal is most worth
+    /// cancelling — the walk the user is waiting through is the one they meant
+    /// to avoid.
     fn toggle_shallow(&mut self) {
         let panel = self.active_panel();
         // An archive is also not local, but for the opposite reason: its sizes
@@ -3969,11 +3976,14 @@ impl FileBrowser {
             ));
             return;
         }
-        let Screen::Main(state) = panel.current_screen() else {
-            return;
+        // What the toggle would act on: the resolved tree's root and mode, or
+        // an in-flight scan's directory and mode.
+        let (root, shallow) = match panel.current_screen() {
+            Screen::Main(state) => (state.root_path().clone(), state.tree.is_shallow()),
+            Screen::Loading(state) => (state.path.clone(), state.source.is_shallow()),
+            _ => return,
         };
-        if state.tree.is_shallow() {
-            let root = state.root_path().clone();
+        if shallow {
             self.modal_target = Some(ModalTarget::MeasureDirs);
             self.modal = Modal::Confirm(ConfirmDialog::new(format!(
                 "Measure every directory under {}? This walks the whole tree.",
@@ -4030,13 +4040,23 @@ impl FileBrowser {
 
     /// Rebuild the active panel's tree with measuring on or off, and remember
     /// the choice for this directory.
+    ///
+    /// An in-flight scan is redirected rather than waited out: its walk is the
+    /// work being replaced, so it is cancelled and a fresh scan of the same
+    /// directory in the new mode takes its place.
     fn set_shallow(&mut self, shallow: bool) {
-        let Screen::Main(state) = self.active_panel().current_screen() else {
-            return;
+        // What is being re-scanned, and the order it will be scanned in: the
+        // resolved tree's root and sort, or an in-flight scan's.
+        let (root, source, sort_mode) = match self.active_panel().current_screen() {
+            Screen::Main(state) => (
+                state.root_path().clone(),
+                state.tree.source.clone(),
+                state.tree.sort_mode,
+            ),
+            Screen::Loading(state) => (state.path.clone(), state.source.clone(), state.sort_mode),
+            _ => return,
         };
-        let root = state.root_path().clone();
-        let source = state.tree.source.with_shallow(shallow);
-        let sort_mode = state.tree.sort_mode;
+        let source = source.with_shallow(shallow);
 
         // A fresh scan rather than an in-place edit: the sizes are what changed,
         // and they are computed during the walk.
@@ -4056,7 +4076,15 @@ impl FileBrowser {
         // next `q` looked like it had done nothing — it popped back to the
         // measured view of where you already were instead of returning to the
         // parent. Toggling twice buried the real parent two screens down.
-        *self.active_panel_mut().current_screen_mut() = Screen::loading_with_source_sorted(
+        //
+        // A running scan is cancelled first: the replacement only takes the
+        // directory and the mode from it, and the token stops the walk within a
+        // handful of entries instead of racing the new scan to completion.
+        let panel = self.active_panel_mut();
+        if panel.current_screen().is_loading() {
+            panel.current_screen_mut().cancel_loading();
+        }
+        *panel.current_screen_mut() = Screen::loading_with_source_sorted(
             source,
             root.clone(),
             cache,
@@ -5523,10 +5551,11 @@ impl FileBrowser {
                                 }
                             }
                             ModalTarget::CreateDir => {
-                                // Where it will land, read before the call: the
-                                // screen updates its own tree, and the screens
-                                // beneath it need the same directory re-listed
-                                // or `h` back up misses the new entry.
+                                // Where it will land, read before the call:
+                                // the creation itself only makes the directory,
+                                // and the re-list below is what shows it — on
+                                // this screen and on every screen showing the
+                                // directory, or `h` back up misses the new entry.
                                 let parent = match self.active_panel().current_screen() {
                                     Screen::Main(s) => Some(s.target_dir()),
                                     _ => None,
@@ -5994,6 +6023,10 @@ impl FileBrowser {
         use crate::vfs::sftp::{ConnectOutcome, SftpFs};
         use std::sync::Arc;
 
+        // Named before `target` is moved into the task below: the overlay says
+        // which host is being dialled, and a wait the user can barely see is
+        // worse than one that names itself.
+        let detail = target.display_name();
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             // A host key that isn't recorded is accepted here; a proper prompt
@@ -6021,7 +6054,7 @@ impl FileBrowser {
         // No cancel token: there is nothing cooperative to trip inside a russh
         // handshake, so `q`/`Esc` detaches the task through `cancel_connect`.
         if let Some(panel) = self.panels.get_mut(target_panel) {
-            panel.set_busy("Connecting", None, None);
+            panel.set_busy("Connecting", Some(detail), None, None);
         }
     }
 
@@ -6144,6 +6177,10 @@ impl FileBrowser {
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         let path = container.clone();
+        // Named for the overlay before `container` moves into the task below.
+        let detail = container
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string());
         // `spawn_blocking`, not `spawn`: this is CPU-bound and would otherwise
         // stall every other task sharing that worker thread.
         tokio::task::spawn_blocking(move || {
@@ -6165,7 +6202,7 @@ impl FileBrowser {
         // panel still waiting.
         let target = self.active;
         if let Some(panel) = self.panels.get_mut(target) {
-            panel.set_busy("Reading archive", None, None);
+            panel.set_busy("Reading archive", detail, None, None);
         }
     }
 
@@ -6377,7 +6414,7 @@ impl FileBrowser {
             target_panel: target,
         });
         if let Some(panel) = self.panels.get_mut(target) {
-            panel.set_busy("Creating archive", Some(progress), Some(cancel));
+            panel.set_busy("Creating archive", None, Some(progress), Some(cancel));
         }
     }
 
@@ -7396,7 +7433,7 @@ impl FileBrowser {
         let dest = self.copy_dest_panel;
         let progress_handle = self.op_progress.clone();
         if let Some(panel) = self.panels.get_mut(dest) {
-            panel.set_busy("Copying", progress_handle, None);
+            panel.set_busy("Copying", None, progress_handle, None);
         }
     }
 
@@ -7617,7 +7654,7 @@ impl FileBrowser {
         // to stop holding the other pane hostage.
         let progress_handle = self.op_progress.clone();
         let cancel_handle = self.op_cancel.clone();
-        self.panels[src_panel].set_busy("Moving", progress_handle, cancel_handle);
+        self.panels[src_panel].set_busy("Moving", None, progress_handle, cancel_handle);
     }
 
     /// Rename `old_path` to `new_name` within its own directory.

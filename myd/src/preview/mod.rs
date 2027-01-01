@@ -217,7 +217,7 @@ async fn load_inner(fs: Arc<dyn Vfs>, req: &PreviewRequest) -> anyhow::Result<Pr
     // render PDFs, so "which tool" depends on the file and not just on what is
     // installed.
     if filetype::is_image_like(label) || filetype::is_pdf(label) {
-        return render_image(fs, req).await;
+        return render_image(fs, req, None).await;
     }
 
     // An archive previews as its table of contents. This has to come before the
@@ -276,6 +276,31 @@ async fn load_inner(fs: Arc<dyn Vfs>, req: &PreviewRequest) -> anyhow::Result<Pr
     // megabyte has to be *decompressed*, which took 758ms for an .mp4 whose
     // preview is one line of text saying it is binary.
     let head = read_head(fs.clone(), path, want.min(SNIFF_BYTES as u64)).await?;
+
+    // The name has decided nothing — no extension, or one that means nothing
+    // here. The bytes still know what the file is: an extensionless PNG, PDF
+    // or archive is one of those all the same, and "Binary file" is the wrong
+    // answer to all of them. The head is already read and identifying it
+    // costs a handful of comparisons, so the fallback is free to run.
+    if let Some(detected) = crate::utils::magic::identify(&head) {
+        return match detected {
+            crate::utils::magic::Detected::Image(ext) => render_image(fs, req, Some(ext)).await,
+            crate::utils::magic::Detected::Pdf => render_image(fs, req, Some("pdf")).await,
+            crate::utils::magic::Detected::Archive(format) => {
+                let name = label
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| label.display().to_string());
+                let detail = if req.compact_listing {
+                    crate::vfs::archive::listing::Detail::NamesOnly
+                } else {
+                    crate::vfs::archive::listing::Detail::Full
+                };
+                crate::vfs::archive::listing::preview(fs, path, format, &name, detail).await
+            }
+        };
+    }
+
     if !filetype::looks_like_text(&head) {
         return Ok(PreviewContent::Note {
             message: format!(
@@ -386,9 +411,24 @@ pub(crate) async fn read_head(fs: Arc<dyn Vfs>, path: &VPath, len: u64) -> anyho
 }
 
 /// Render an image or PDF through whichever external tool suits it.
-async fn render_image(fs: Arc<dyn Vfs>, req: &PreviewRequest) -> anyhow::Result<PreviewContent> {
+// `sniffed_ext` is the extension the file's bytes just proved it has, when
+// its name carries none worth trusting. Tool choice, paging and the staged
+// copy all key off the effective extension, sniffed or named alike.
+async fn render_image(
+    fs: Arc<dyn Vfs>,
+    req: &PreviewRequest,
+    sniffed_ext: Option<&'static str>,
+) -> anyhow::Result<PreviewContent> {
     let caps = image::capabilities();
     let label = req.label.as_path();
+
+    let ext: Option<String> = sniffed_ext.map(str::to_string).or_else(|| {
+        label
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+    });
+    let is_pdf = ext.as_deref() == Some("pdf");
 
     // Asked for once and used for every decision below, so a request that wants
     // cells cannot take a graphics path by one branch reading the global and
@@ -411,15 +451,15 @@ async fn render_image(fs: Arc<dyn Vfs>, req: &PreviewRequest) -> anyhow::Result<
     // Only when the file is small enough to survive the trip: inside a
     // multiplexer an oversized inline image is silently not drawn, and the
     // renderer can shrink where sending the original cannot.
-    if protocol == graphics::Protocol::Iterm2 && graphics::iterm_decodes_natively(label) {
+    if protocol == graphics::Protocol::Iterm2 && graphics::iterm_decodes_natively(ext.as_deref()) {
         if let Some(content) = native_iterm_image(fs.clone(), req).await? {
             return Ok(content);
         }
     }
 
-    let Some(backend) = caps.backend_for(label) else {
+    let Some(backend) = caps.backend_for(is_pdf) else {
         return Ok(PreviewContent::Note {
-            message: caps.explain_missing(label),
+            message: caps.explain_missing(is_pdf),
         });
     };
 
@@ -444,13 +484,10 @@ async fn render_image(fs: Arc<dyn Vfs>, req: &PreviewRequest) -> anyhow::Result<
             });
         }
         let bytes = read_head(fs, &req.path, meta.len).await?;
-        let ext = label
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("preview");
+        let suffix = ext.as_deref().unwrap_or("preview");
         let mut tmp = tempfile::Builder::new()
             .prefix("myd-preview-")
-            .suffix(&format!(".{ext}"))
+            .suffix(&format!(".{suffix}"))
             .tempfile()?;
         std::io::Write::write_all(tmp.as_file_mut(), &bytes)?;
         Some(tmp)
@@ -469,7 +506,7 @@ async fn render_image(fs: Arc<dyn Vfs>, req: &PreviewRequest) -> anyhow::Result<
     let probe = render_path.clone();
     // Only a paged format is asked for a page count; an ordinary image reports
     // `None`, which is what tells the pane to scroll rather than page.
-    let paged = filetype::is_pdf(label);
+    let paged = is_pdf;
     let (rendered, pages) = tokio::task::spawn_blocking(move || {
         (
             image::render(backend, &render_path, cols, rows, page, protocol),

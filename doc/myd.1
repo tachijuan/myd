@@ -1,4 +1,4 @@
-.TH "MYD" "1" "September 2026" "myd 1.8.1" "User Commands"
+.TH "MYD" "1" "December 2026" "myd 1.9.0" "User Commands"
 .SH NAME
 myd \- vi-like terminal file browser
 .SH SYNOPSIS
@@ -588,7 +588,9 @@ Turning measuring back on asks first, since that is the walk you avoided. The
 choice is remembered per directory in \fB~/.config/myd/hosts.toml\fR, so
 somewhere you have decided not to measure opens that way next time. It can also
 be set from the \fBgd\fR picker's actions panel, without opening the directory
-at all.
+at all. \fBS\fR works while a directory is still being scanned, too: pressed
+during a scan it cancels the walk and re-lists the directory unmeasured, so a
+full traversal started by accident can be abandoned the moment it is noticed.
 .IP
 A pane that is already shallow stays shallow as you walk into subdirectories,
 whatever those directories have remembered: what the pane shows is what it does,
@@ -1099,6 +1101,13 @@ however long it is, rather than losing its colours entirely once it crosses a
 threshold. Only the first megabyte of a large file is read; the footer reads
 \fBtruncated\fR when that happened. A binary file is reported with its size
 rather than written out as control characters.
+.PP
+A file's type is decided by its extension. When the name says nothing \(em no
+extension, or one that means nothing here \(em the file's own bytes are asked
+instead: the magic patterns \fBfile(1)\fR keeps identify images, PDFs and
+archive containers, so an extensionless photograph, paper or backup previews
+exactly as its named twin would. Bytes that say nothing known are still
+reported as binary.
 .PP
 Markdown has its own highlighter rather than going through the general grammar,
 which makes it roughly four thousand times faster (37 microseconds against 170

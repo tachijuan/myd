@@ -1272,3 +1272,95 @@ sftp_test!(h_climbs_out_of_a_remote_start_directory, env, {
 
     std::fs::remove_dir_all(&under_home).ok();
 });
+
+sftp_test!(gn_cost_does_not_scale_with_the_number_of_subdirectories, env, {
+    use std::time::Instant;
+    // `gn` used to re-list every child of the directory it created in — one
+    // SFTP round trip per child, blocking the event loop — so creating a
+    // directory in a directory of directories froze the UI for seconds. The
+    // reload is level-only now: the cost must not grow with the child count.
+    //
+    // The bound is generous (the whole operation is two round trips) but far
+    // under what the per-child descent cost here: 150 children took ~64 ms
+    // before the fix against ~2 ms after, on this same local harness.
+    let char_key = |c: char| {
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char(c),
+            crossterm::event::KeyModifiers::NONE,
+        )
+    };
+    let enter = || {
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        )
+    };
+
+    let scale = env.remote_dir.join("scale_n");
+    std::fs::create_dir_all(&scale).unwrap();
+    for d in 0..150 {
+        let sub = scale.join(format!("s{d:03}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        for f in 0..5 {
+            std::fs::write(sub.join(format!("f{f}.txt")), vec![0u8; 8]).unwrap();
+        }
+    }
+
+    let local = tempfile::tempdir().unwrap();
+    let mut app = myd::app::FileBrowser::new(Some(local.path().to_path_buf()), None, false);
+    let target = format!(
+        "sftp://{}@{}:{}{}",
+        whoami(),
+        env.host,
+        env.port,
+        scale.display()
+    );
+    app.connect_on_start(&target);
+    for _ in 0..600 {
+        app.tick_for_test();
+        if matches!(app.current_screen(), myd::screen::Screen::Main(_))
+            && !app.is_connecting_for_test()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    for _ in 0..600 {
+        app.tick_for_test();
+        app.resolve_loading_for_test();
+        if matches!(app.current_screen(), myd::screen::Screen::Main(_)) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    app.handle_key_for_test(char_key('g'));
+    app.handle_key_for_test(char_key('n'));
+    for c in "nd150".chars() {
+        app.handle_key_for_test(char_key(c));
+    }
+    let t = Instant::now();
+    app.handle_key_for_test(enter());
+    let elapsed = t.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(25),
+        "gn in a 150-child directory took {elapsed:?}; the per-child \
+         re-listing must be gone"
+    );
+
+    // Fast *and* correct: the new directory is listed, not merely created.
+    let listed = match app.current_screen() {
+        myd::screen::Screen::Main(st) => st
+            .tree
+            .lines
+            .iter()
+            .any(|l| l.name == "nd150"),
+        _ => false,
+    };
+    assert!(listed, "the new directory must be listed after gn");
+
+    for d in 0..150 {
+        std::fs::remove_dir_all(scale.join(format!("s{d:03}"))).ok();
+    }
+    std::fs::remove_dir_all(&scale).ok();
+});

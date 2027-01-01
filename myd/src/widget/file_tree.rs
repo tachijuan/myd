@@ -381,12 +381,24 @@ fn resort_node(node: &mut TreeNode, source: &Source, cache: &SizeCache, sort_mod
 }
 
 /// Reload children from disk at every expanded level (preserves expanded state).
+///
+/// With `deep`, the descent continues into the node's children; without it,
+/// only the node's own listing is re-read. The distinction matters because
+/// each level re-listed is one `read_dir` — and one blocking SFTP round trip
+/// on a remote panel, where the event loop waits for it. Operations that
+/// change a single directory's own listing (creating a directory, renaming,
+/// a transfer landing) pass `false`: the change is in that listing alone, and
+/// re-listing every child below it costs a round trip per child — the
+/// difference between an instant `gn` and a multi-second freeze in a
+/// directory of directories. The children were re-listed anyway, hidden
+/// behind their collapsed state, and whatever is expanded later loads fresh.
 fn reload_node(
     node: &mut TreeNode,
     source: &Source,
     cache: &SizeCache,
     sort_mode: SortMode,
     show_hidden: bool,
+    deep: bool,
 ) {
     if !node.is_dir {
         return;
@@ -394,10 +406,10 @@ fn reload_node(
     node.children = Some(load_children(
         source, &node.path, cache, sort_mode, show_hidden, None, None,
     ));
-    if node.is_expanded {
+    if deep && node.is_expanded {
         if let Some(ref mut children) = node.children {
             for child in children.iter_mut() {
-                reload_node(child, source, cache, sort_mode, show_hidden);
+                reload_node(child, source, cache, sort_mode, show_hidden, deep);
             }
         }
     }
@@ -1312,7 +1324,9 @@ impl FileTree {
 
         // Local: hidden entries may have been skipped by `load_children` while
         // hidden was off, so re-list expanded levels to pick them up. Cheap on a
-        // local disk.
+        // local disk. Deep: a hidden entry can sit at any level, so every
+        // expanded level has to be re-listed — the one reload where the
+        // children are the point.
         self.size_cache.clear();
         let source = self.source.clone();
         reload_node(
@@ -1321,6 +1335,7 @@ impl FileTree {
             &self.size_cache,
             self.sort_mode,
             self.show_hidden,
+            true,
         );
         self.reflatten();
     }
@@ -1806,9 +1821,12 @@ fn reload_children_by_path(
 ) -> bool {
     if node.resolved_path == target {
         if node.is_dir && node.children.is_some() {
-            // Reload this level; children already in the cache are skipped, so a
-            // newly created (uncached) entry is the only real work.
-            reload_node(node, source, cache, sort_mode, show_hidden);
+            // Reload this level only — the operation that got here changed
+            // this directory's own listing, nothing below it. Children
+            // already in the cache are skipped, so a newly created (uncached)
+            // entry is the only real work; re-listing the children too would
+            // be one round trip each, for listings nothing is showing.
+            reload_node(node, source, cache, sort_mode, show_hidden, false);
         }
         return true;
     }

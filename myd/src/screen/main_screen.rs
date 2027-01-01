@@ -800,9 +800,14 @@ impl MainScreenState {
     }
 
     /// Create a subdirectory named `name` in the cursor's current directory.
-    /// A blank name is a no-op. Only the affected directory level is reloaded
-    /// (not the whole tree), so this stays fast even in a large tree.
+    /// A blank name is a no-op.
     /// Returns an error message for the caller to surface, or `None` on success.
+    ///
+    /// Refreshing the listing is the caller's job: the app follows a creation
+    /// with `reload_dir_everywhere`, which re-lists this screen and every
+    /// other screen showing the directory in one pass. Reloading here as well
+    /// would list the same level twice — one blocking round trip each on a
+    /// remote panel.
     pub fn create_dir(&mut self, name: &str) -> Option<String> {
         let name = name.trim();
         if name.is_empty() {
@@ -817,10 +822,6 @@ impl MainScreenState {
         if let Err(e) = self.tree.source.create_dir_all(&dir) {
             return Some(format!("Could not create '{}': {}", name, e));
         }
-        // Reload just the parent level so the new directory appears, keeping the
-        // size cache and the rest of the tree intact.
-        self.tree.reload_dir(&parent);
-        self.rebuild_treemap_and_info();
         None
     }
 

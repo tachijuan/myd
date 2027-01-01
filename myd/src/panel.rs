@@ -85,6 +85,13 @@ pub struct Panel {
 pub struct PanelBusy {
     /// Shown in the panel's overlay — "Connecting", "Moving", …
     pub verb: &'static str,
+    /// What the wait is aimed at, in one line — the host being dialled, the
+    /// archive being read. Shown under the verb, so a wait that cannot report
+    /// progress still says *what* is happening and not only that something is.
+    pub detail: Option<String>,
+    /// When the wait began. Drives the overlay's elapsed-time readout and its
+    /// spinner phase: an unmeasurable wait should still show it is alive.
+    pub started: std::time::Instant,
     /// Live counts for the operations that report them. `None` leaves the
     /// overlay a plain spinner, which is all an unmeasurable wait can honestly
     /// show.
@@ -299,14 +306,20 @@ impl Panel {
     /// The panel's screen stack is left alone — the overlay draws over whatever
     /// it was showing, so clearing the state is all it takes to put the pane
     /// back, and a failed operation cannot leave it blank.
+    ///
+    /// `detail` names what the wait is aimed at, when there is a thing to
+    /// name; the overlay shows it under the verb.
     pub fn set_busy(
         &mut self,
         verb: &'static str,
+        detail: Option<String>,
         progress: Option<crate::widget::progress::OpProgress>,
         cancel: Option<crate::utils::sizes::CancelToken>,
     ) {
         self.busy = Some(PanelBusy {
             verb,
+            detail,
+            started: std::time::Instant::now(),
             progress,
             cancel,
         });

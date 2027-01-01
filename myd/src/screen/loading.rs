@@ -9,10 +9,11 @@ use std::path::PathBuf;
 use std::time::Instant;
 use tokio::sync::oneshot;
 
-use super::ScreenState;
+use super::{ScreenState, SortMode};
 use crate::utils::sizes::CancelToken;
 use crate::widget::file_tree::FileTree;
 use crate::widget::progress::OpProgress;
+use crate::widget::source::Source;
 
 /// State for a loading screen shown while a directory tree is being built.
 pub struct LoadingState {
@@ -28,6 +29,13 @@ pub struct LoadingState {
     pub started: Instant,
     /// Spinner frame index (0-based, incremented each render).
     pub spinner: usize,
+    /// The source the scan is building through — which also says whether it
+    /// measures directories. `S` during the scan reads this to decide whether
+    /// there is a walk left to redirect.
+    pub source: Source,
+    /// The order the scan will sort in, so a scan redirected mid-flight comes
+    /// back in the order the user was about to see.
+    pub sort_mode: SortMode,
 }
 
 impl LoadingState {
@@ -36,6 +44,8 @@ impl LoadingState {
         rx: oneshot::Receiver<Option<FileTree>>,
         cancel: CancelToken,
         progress: OpProgress,
+        source: Source,
+        sort_mode: SortMode,
     ) -> Self {
         Self {
             path,
@@ -44,6 +54,8 @@ impl LoadingState {
             progress,
             started: Instant::now(),
             spinner: 0,
+            source,
+            sort_mode,
         }
     }
 
@@ -91,8 +103,7 @@ impl ScreenState for LoadingState {
             area,
         );
 
-        let spinners = ['┤', '┘', '┴', '┙', '┷', '┻', '┹', '┺', '┸', '├'];
-        let spin_char = spinners[self.spinner % spinners.len()];
+        let spin_char = crate::widget::progress::spinner_char(self.spinner);
         let elapsed = self.started.elapsed();
         let time_str = if elapsed.as_secs() < 1 {
             format!("{}ms", elapsed.as_millis())

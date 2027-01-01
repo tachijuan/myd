@@ -650,17 +650,13 @@ pub fn cell_size() -> Option<(u16, u16)> {
 ///
 /// Deliberately conservative: only formats iTerm2 is known to decode, and only
 /// still images. Anything else goes through the renderer as before.
-pub fn iterm_decodes_natively(path: &std::path::Path) -> bool {
-    let Some(ext) = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-    else {
-        return false;
-    };
+///
+/// Takes the extension rather than the path: a file whose name carries none
+/// still has the extension its bytes proved, and that is what qualifies it.
+pub fn iterm_decodes_natively(ext: Option<&str>) -> bool {
     matches!(
-        ext.as_str(),
-        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "tif" | "tiff" | "webp" | "heic"
+        ext,
+        Some("jpg" | "jpeg" | "png" | "gif" | "bmp" | "tif" | "tiff" | "webp" | "heic")
     )
 }
 
@@ -1931,20 +1927,22 @@ mod tests {
     /// iTerm2 decodes the file itself, so its own bytes go over instead.
     #[test]
     fn iterm_takes_the_file_in_its_own_format() {
-        for name in ["a.jpg", "a.JPEG", "b.png", "c.gif", "d.webp", "e.heic"] {
+        for ext in ["jpg", "jpeg", "png", "gif", "webp", "heic"] {
             assert!(
-                iterm_decodes_natively(std::path::Path::new(name)),
-                "{name} should be sent as-is"
+                iterm_decodes_natively(Some(ext)),
+                "{ext} should be sent as-is"
             );
         }
         // Anything that needs rendering, or whose format iTerm2 may not open,
         // still goes through the renderer.
-        for name in ["a.pdf", "b.svg", "c.psd", "d.xcf", "noext", "e.mp4"] {
+        for ext in ["pdf", "svg", "psd", "xcf", "mp4"] {
             assert!(
-                !iterm_decodes_natively(std::path::Path::new(name)),
-                "{name} must not be sent as-is"
+                !iterm_decodes_natively(Some(ext)),
+                "{ext} must not be sent as-is"
             );
         }
+        // And a file with no extension at all is not sent as-is.
+        assert!(!iterm_decodes_natively(None));
     }
 
     /// The escape must be well-formed and state the size the same way the

@@ -152,7 +152,16 @@ impl Screen {
                 let _ = tx.send(tree);
             }
         });
-        Screen::Loading(LoadingState::new(path, rx, cancel, progress))
+        // The source the scan builds through, recorded on the screen so a
+        // mid-flight redirect can read what it was doing. This one measures.
+        Screen::Loading(LoadingState::new(
+            path,
+            rx,
+            cancel,
+            progress,
+            crate::widget::source::Source::Local,
+            sort_mode,
+        ))
     }
 
     /// Start loading a *remote* directory tree from a [`Source`].
@@ -189,6 +198,9 @@ impl Screen {
         let (tx, rx) = oneshot::channel();
         let cancel = CancelToken::new();
         let progress = OpProgress::new();
+        // Recorded on the screen before `source` moves into the scan: a
+        // mid-flight redirect reads it to see what the scan was doing.
+        let screen_source = source.clone();
         tokio::task::spawn_blocking({
             let path = path.clone();
             let cancel = cancel.clone();
@@ -208,7 +220,14 @@ impl Screen {
                 let _ = tx.send(tree);
             }
         });
-        Screen::Loading(LoadingState::new(path, rx, cancel, progress))
+        Screen::Loading(LoadingState::new(
+            path,
+            rx,
+            cancel,
+            progress,
+            screen_source,
+            sort_mode,
+        ))
     }
 
     pub fn main(path: std::path::PathBuf) -> Self {

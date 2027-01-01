@@ -2956,6 +2956,37 @@ async fn test_n_creates_directory_in_current_pane() {
     );
 }
 
+/// The new directory is on screen the moment `gn` is submitted. The reload
+/// happens inside the key handling — the listing is re-listed once, on this
+/// screen and on every screen showing it — not deferred to a later tick.
+#[tokio::test]
+async fn gn_shows_the_new_directory_on_the_spot() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("sub/f.txt"), "x").unwrap();
+    let mut app = FileBrowser::new(Some(dir.path().to_path_buf()), None, false);
+    settle(&mut app).await;
+
+    app.handle_key_for_test(char_key('g'));
+    app.handle_key_for_test(char_key('n'));
+    for c in "fresh".chars() {
+        app.handle_key_for_test(char_key(c));
+    }
+    app.handle_key_for_test(key(crossterm::event::KeyCode::Enter));
+
+    // No settle and no tick: whatever reloads the listing must have run
+    // inside the key press itself.
+    let names: Vec<String> = match app.current_screen() {
+        Screen::Main(s) => s.tree.lines.iter().map(|l| l.name.clone()).collect(),
+        _ => vec![],
+    };
+    assert!(
+        names.iter().any(|n| n == "fresh"),
+        "the new directory must be listed at once; the tree shows {:?}",
+        names
+    );
+}
+
 #[tokio::test]
 async fn test_n_creates_inside_directory_under_cursor() {
     use myd::app::FileBrowser;
@@ -3955,6 +3986,60 @@ async fn q_cancels_a_hanging_connection_and_returns_to_browsing() {
 }
 
 // ---------------------------------------------------------------------------
+// The connecting overlay has to be impossible to miss: it used to be a small
+// static box that was easy to overlook on a slow host, and said nothing about
+// what it was connecting to or how to back out.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_connecting_overlay_names_the_host_and_shows_the_way_out() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+    let mut app = FileBrowser::new(Some(dir.path().to_path_buf()), None, false);
+    settle(&mut app).await;
+
+    app.connect_on_start("sftp://alice@example.com/tmp");
+    assert!(app.is_connecting_for_test());
+    let out = screen_text(&mut app, 100, 30);
+    assert!(out.contains("Connecting"), "the verb is missing:\n{out}");
+    assert!(
+        out.contains("alice@example.com"),
+        "the host being dialled is missing:\n{out}"
+    );
+    assert!(
+        out.contains("Press q or Esc to cancel"),
+        "the way out is missing:\n{out}"
+    );
+    // The spinner frame proves the overlay is not a dead static box: whatever
+    // frame the clock lands on, it is one of the app's spinner glyphs.
+    assert!(
+        ['┤', '┘', '┴', '┙', '┷', '┻', '┹', '┺', '┸', '├']
+            .iter()
+            .any(|c| out.contains(*c)),
+        "no spinner frame is drawn:\n{out}"
+    );
+}
+
+#[tokio::test]
+async fn the_connecting_overlay_shows_elapsed_time() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+    let mut app = FileBrowser::new(Some(dir.path().to_path_buf()), None, false);
+    settle(&mut app).await;
+
+    app.connect_on_start("sftp://192.0.2.1/tmp"); // TEST-NET-1, never routable
+    assert!(app.is_connecting_for_test());
+    let out = screen_text(&mut app, 100, 30);
+    // Under a second in, the readout is in milliseconds; the point is that an
+    // elapsed-time readout exists at all, so a long wait is distinguishable
+    // from a hung one.
+    assert!(
+        out.contains("ms)") || out.contains("s)"),
+        "no elapsed-time readout:\n{out}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // A busy pane must not freeze the other one.
 //
 // Connecting, moving, copying and reading an archive used to raise an app-wide
@@ -3976,7 +4061,11 @@ async fn connecting_in_one_pane_leaves_the_other_interactive() {
         Some(right.path().to_path_buf()),
         true,
     );
-    settle(&mut app).await;
+    // settle_all, not settle: the test Tabs to the other pane and reads it,
+    // and settle only waits for the *active* one. Under a loaded parallel run
+    // the second pane's scan is sometimes still running at that point, and a
+    // pane that is still loading has no cursor to move.
+    settle_all(&mut app).await;
 
     // Dial an unroutable address from panel 0, so the attempt hangs.
     app.connect_on_start_in_panel("sftp://192.0.2.1/tmp", 0); // TEST-NET-1
@@ -4071,7 +4160,10 @@ async fn connecting_from_the_gd_picker_does_not_swallow_the_other_panes_keys() {
         Some(right.path().to_path_buf()),
         true,
     );
-    settle(&mut app).await;
+    // settle_all, not settle: the test Tabs to the other pane and reads it,
+    // and settle only waits for the *active* one — a second pane whose scan
+    // is still running has no cursor to move, and the read races it.
+    settle_all(&mut app).await;
     assert_eq!(app.active_panel_for_test(), 0);
 
     // gd, then type an unroutable sftp URL into the path field and submit.
@@ -12919,6 +13011,110 @@ async fn shallow_flag_applies_to_both_panes() {
     assert!(panel_is_shallow(&app, 1), "and so is the right");
 }
 
+/// `S` during a scan turns the running traversal into a shallow one.
+///
+/// The moment the key exists for: the user entered a large directory, the walk
+/// began, and before it finishes they decide they only meant to look around.
+/// `S` used to do nothing until the scan resolved; now it cancels the walk and
+/// re-scans unmeasured, and the choice is remembered like any other `S`.
+#[tokio::test]
+async fn s_during_a_scan_turns_it_shallow() {
+    let cfg = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    // Canonical because the panel canonicalizes its start path, and on macOS
+    // the tempdir path goes through a symlink (/var -> /private/var).
+    let root_path = root.path().canonicalize().unwrap();
+    // Enough substance that the walk is still running when the next key
+    // lands: a directory of directories, each with files to size.
+    std::fs::create_dir_all(root_path.join("big")).unwrap();
+    for d in 0..20 {
+        let sub = root_path.join("big").join(format!("d{d:02}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        for f in 0..10 {
+            std::fs::write(sub.join(format!("f{f:02}")), vec![0u8; 128]).unwrap();
+        }
+    }
+    std::fs::write(root_path.join("big").join("top.bin"), vec![0u8; 1024]).unwrap();
+
+    let mut app = FileBrowser::new(Some(root_path.clone()), None, false);
+    app.set_hosts_for_test(myd::hosts::HostCatalog::load_from_unseeded(
+        &cfg.path().join("hosts.toml"),
+    ));
+    settle(&mut app).await;
+
+    // Enter "big", then press `S` before the scan resolves. Nothing ticks
+    // between the two keys, so the redirect provably happens while the screen
+    // is still Loading.
+    cursor_onto(&mut app, "big");
+    app.handle_key_for_test(key(crossterm::event::KeyCode::Enter));
+    app.handle_key_for_test(char_key('S'));
+    assert!(
+        matches!(app.current_screen(), myd::screen::Screen::Loading(_)),
+        "`S` during a scan must replace the scan with another scan, \
+         not resolve it"
+    );
+
+    settle_into(&mut app, &root_path.join("big")).await;
+    assert!(
+        tree_is_shallow(&app),
+        "the redirected scan must come back unmeasured"
+    );
+    assert!(
+        app.hosts_for_test()
+            .dir_is_shallow(&root_path.join("big").to_string_lossy()),
+        "the choice must be remembered for the directory, as `S` always remembers it"
+    );
+}
+
+/// `S` during a *shallow* scan offers the measuring walk, same as on a
+/// resolved shallow tree — and confirming starts it.
+#[tokio::test]
+async fn s_during_a_shallow_scan_offers_to_measure() {
+    let cfg = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root_path.join("sub/deep")).unwrap();
+    std::fs::write(root_path.join("sub/deep/f.bin"), vec![0u8; 4096]).unwrap();
+    std::fs::write(root_path.join("sub/top.txt"), vec![0u8; 512]).unwrap();
+
+    let mut app = FileBrowser::new_shallow(Some(root_path.clone()), None, false, true);
+    app.set_hosts_for_test(myd::hosts::HostCatalog::load_from_unseeded(
+        &cfg.path().join("hosts.toml"),
+    ));
+    settle(&mut app).await;
+    assert!(tree_is_shallow(&app), "starts shallow, from the flag");
+
+    // Into "sub": a shallow scan is pushed, and `S` lands while it is in
+    // flight — before anything resolves it.
+    cursor_onto(&mut app, "sub");
+    app.handle_key_for_test(key(crossterm::event::KeyCode::Enter));
+    app.handle_key_for_test(char_key('S'));
+    assert_eq!(
+        app.modal_kind_for_test(),
+        "confirm",
+        "a shallow scan must be offered the walk, not silently re-scanned shallow"
+    );
+
+    // Confirming starts the measured scan of the same directory.
+    app.handle_key_for_test(char_key('y'));
+    settle_into(&mut app, &root_path.join("sub")).await;
+    assert!(
+        !tree_is_shallow(&app),
+        "confirming the offer must start measuring"
+    );
+    // And the walk actually ran: the nested directory carries its real size.
+    let measured = match app.current_screen() {
+        myd::screen::Screen::Main(s) => s
+            .tree
+            .lines
+            .iter()
+            .find(|l| l.name == "deep")
+            .and_then(|l| s.tree.size_cache.get(&l.resolved_path)),
+        _ => None,
+    };
+    assert_eq!(measured, Some(4096), "the confirmed walk must have measured");
+}
+
 /// Drive ticks until panel 0 is showing `dir` as a resolved Main screen.
 ///
 /// `settle` returns as soon as the top screen is Main, which after Enter is
@@ -13413,6 +13609,75 @@ async fn settle_preview(app: &mut myd::app::FileBrowser) {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     panic!("preview never loaded");
+}
+
+// ---------------------------------------------------------------------------
+// A name that says nothing must not stop the preview: the file's own bytes
+// say what it is, and the magic patterns decide in the name's place.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_extensionless_archive_previews_as_its_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    // A real zip, named as though it had never heard of extensions.
+    let file = std::fs::File::create(dir.path().join("backup")).unwrap();
+    let mut w = zip::ZipWriter::new(file);
+    let opts: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default();
+    w.start_file("inner.txt", opts).unwrap();
+    std::io::Write::write_all(&mut w, b"inside the archive\n").unwrap();
+    w.finish().unwrap();
+
+    let mut app = FileBrowser::new(Some(dir.path().to_path_buf()), None, false);
+    settle(&mut app).await;
+    cursor_onto(&mut app, "backup");
+    app.handle_key_for_test(char_key(' '));
+    settle_preview(&mut app).await;
+    let out = screen_text(&mut app, 100, 30);
+    assert!(
+        out.contains("inner.txt"),
+        "the archive's member should be listed:\n{out}"
+    );
+}
+
+#[tokio::test]
+async fn an_extensionless_image_is_not_called_a_binary_file() {
+    let dir = tempfile::tempdir().unwrap();
+    // A PNG header and nothing else: enough for the bytes to say what the
+    // file is, whether or not a renderer can make anything of it. The old
+    // answer to this file was "Binary file (8 B)".
+    std::fs::write(
+        dir.path().join("photo"),
+        [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+    )
+    .unwrap();
+
+    let mut app = FileBrowser::new(Some(dir.path().to_path_buf()), None, false);
+    settle(&mut app).await;
+    cursor_onto(&mut app, "photo");
+    app.handle_key_for_test(char_key(' '));
+    settle_preview(&mut app).await;
+    let out = screen_text(&mut app, 100, 30);
+    assert!(
+        !out.contains("Binary file"),
+        "the bytes should have said image, not binary:\n{out}"
+    );
+}
+
+#[tokio::test]
+async fn an_extensionless_pdf_is_not_called_a_binary_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("paper"), b"%PDF-1.4 ....").unwrap();
+
+    let mut app = FileBrowser::new(Some(dir.path().to_path_buf()), None, false);
+    settle(&mut app).await;
+    cursor_onto(&mut app, "paper");
+    app.handle_key_for_test(char_key(' '));
+    settle_preview(&mut app).await;
+    let out = screen_text(&mut app, 100, 30);
+    assert!(
+        !out.contains("Binary file"),
+        "the bytes should have said PDF, not binary:\n{out}"
+    );
 }
 
 /// Render and return the screen as text, so the pane's own output can be read.
@@ -14486,7 +14751,7 @@ async fn pdf_previews_turn_pages_with_j_and_k() {
     }
     // Needs a timg built with poppler; chafa cannot render PDFs at all.
     let caps = myd::preview::image::capabilities();
-    if caps.backend_for(src).is_none() {
+    if caps.backend_for(true).is_none() {
         eprintln!("no PDF renderer available; skipping");
         return;
     }
@@ -14557,7 +14822,7 @@ async fn image_previews_are_not_paged() {
     use myd::app::FileBrowser;
 
     let src = std::path::Path::new("/usr/share/pixmaps/ubuntu-logo-text.png");
-    if !src.exists() || myd::preview::image::capabilities().backend_for(src).is_none() {
+    if !src.exists() || myd::preview::image::capabilities().backend_for(false).is_none() {
         eprintln!("no image renderer available; skipping");
         return;
     }
@@ -14806,7 +15071,7 @@ async fn image_previews_move_the_tree_cursor() {
     use myd::app::FileBrowser;
 
     let src = std::path::Path::new("/usr/share/pixmaps/ubuntu-logo-text.png");
-    if !src.exists() || myd::preview::image::capabilities().backend_for(src).is_none() {
+    if !src.exists() || myd::preview::image::capabilities().backend_for(false).is_none() {
         eprintln!("no image renderer available; skipping");
         return;
     }

@@ -322,6 +322,30 @@ impl ProgressOverlay {
         }
     }
 
+    /// Build the overlay for a wait with nothing to measure — a connect, an
+    /// archive read.
+    ///
+    /// A bare verb in a small static box was easy to miss: nothing moved, and
+    /// on a dark terminal the dimming is barely a change at all, so a connect
+    /// to a slow host looked like nothing was happening. This borrows the
+    /// loading screen's language instead — a spinner, an elapsed-time
+    /// readout, what is being waited on, and the way out.
+    pub fn waiting(verb: &str, detail: Option<&str>, started: Instant) -> Self {
+        let elapsed = started.elapsed();
+        let title = format!(
+            "{} {}... ({})",
+            spinner_char((elapsed.as_millis() / 100) as usize),
+            verb,
+            format_elapsed(elapsed),
+        );
+        let mut body = Vec::new();
+        if let Some(detail) = detail {
+            body.push(detail.to_string());
+        }
+        body.push(CANCEL_HINT.to_string());
+        Self { title, body }
+    }
+
     pub fn render(&self, frame: &mut Frame, area: Rect) {
         // Dark overlay (semi-transparent background via style).
         frame.render_widget(
@@ -445,6 +469,33 @@ fn format_duration(secs: u64) -> String {
     } else {
         format!("{}s", secs)
     }
+}
+
+/// Elapsed wall time for a waiting overlay's readout. Milliseconds while
+/// brief — a connect that answers in under a second should not read "0s" —
+/// then whole seconds, then the coarse duration format the ETA uses.
+fn format_elapsed(elapsed: std::time::Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs == 0 {
+        format!("{}ms", elapsed.as_millis())
+    } else if secs < 60 {
+        format!("{}s", secs)
+    } else {
+        format_duration(secs)
+    }
+}
+
+/// The way-out line every waiting overlay shows. `q` and `Esc` both walk the
+/// same backing-out chain, and a busy panel always answers to it.
+const CANCEL_HINT: &str = "Press q or Esc to cancel";
+
+/// The app's spinner frames, shared by the loading screen and the waiting
+/// overlay so the two waits read as the same kind of thing.
+const SPINNER_FRAMES: [char; 10] = ['┤', '┘', '┴', '┙', '┷', '┻', '┹', '┺', '┸', '├'];
+
+/// The spinner glyph for a frame index.
+pub fn spinner_char(frame: usize) -> char {
+    SPINNER_FRAMES[frame % SPINNER_FRAMES.len()]
 }
 
 /// Fit one body line into `max` display columns.
