@@ -839,16 +839,48 @@ fn pin_iterm(payload: &str, cols: u16, rows: u16, cell: Option<(u16, u16)>) -> S
 
 /// kitty images are sized by their raster, not by control keys.
 ///
-/// `c=` and `r=` ask the terminal to scale an image into that many cells, and
-/// they are simply ignored here — measured directly: the same picture sent with
-/// and without them drew at exactly the same size, while changing the raster
-/// changed the result. They are the keys most often missing from a partial
-/// implementation of the protocol.
+/// `c=` and `r=` ask the terminal to scale an image into that many cells. Outside
+/// a multiplexer they are ignored — measured directly: the same picture sent with
+/// and without them drew at exactly the same size. But timg adds them when it has
+/// a tty (which it does when run directly in tmux), and inside tmux the outer
+/// terminal *does* respect them, scaling the image by its own cell-size arithmetic
+/// rather than displaying the raster at its pixel dimensions. The result is an
+/// image the wrong size: timg computes `c=` and `r=` from the geometry it was
+/// given, but the terminal multiplies by *its* cell size, which may differ.
 ///
-/// So nothing is added to the escape. The size is controlled where it actually
-/// takes effect, by rendering the raster at the pane's real pixel box — see
+/// So the fields are stripped. The size is controlled where it actually takes
+/// effect, by rendering the raster at the pane's real pixel box — see
 /// [`oversampled_geometry`].
 fn pin_kitty(payload: &str, _cols: u16, _rows: u16) -> String {
+    // Strip c= and r= from the first chunk's header. The header is the text
+    // between `ESC _ G` and the first `;` that separates it from the payload.
+    if let Some(start) = payload.find("\x1b_G") {
+        let hdr_start = start + 3;
+        if let Some(semi) = payload[hdr_start..].find(';') {
+            let hdr_end = hdr_start + semi;
+            let hdr = &payload[hdr_start..hdr_end];
+
+            // Split on commas and filter out c= and r= fields.
+            let mut cleaned = String::with_capacity(hdr.len());
+            for (i, field) in hdr.split(',').enumerate() {
+                if field.starts_with("c=") || field.starts_with("r=") {
+                    continue;
+                }
+                if i > 0 {
+                    cleaned.push(',');
+                }
+                cleaned.push_str(field);
+            }
+
+            // Reconstruct: everything up to and including ESC _ G, then the
+            // cleaned header, then the semicolon and everything after.
+            let mut result = String::with_capacity(payload.len());
+            result.push_str(&payload[..hdr_start]);
+            result.push_str(&cleaned);
+            result.push_str(&payload[hdr_end..]);
+            return result;
+        }
+    }
     payload.to_string()
 }
 
